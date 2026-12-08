@@ -1,6 +1,7 @@
 """Unit tests for gpuwatch. Standard library only:  python3 -m unittest discover -s tests -v"""
 import argparse
 import http.client
+import http.server
 import json
 import os
 import shutil
@@ -338,6 +339,106 @@ class AuthStore(unittest.TestCase):
         self.assertTrue(a.token_ok("Bearer " + a.api_token))
         for bad in ("", "Bearer", "Bearer x", a.api_token, "Basic " + a.api_token):
             self.assertFalse(a.token_ok(bad))
+
+
+class FakeInvoke:
+    """A stand-in InvokeAI: version and queue endpoints, can be stopped and started on the same port."""
+
+    def __init__(self, version):
+        self.version, self.hits, self.srv = version, [], None
+        self.port = None
+        self.start()
+
+    def start(self):
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.hits.append(self.path)
+                body = {"/api/v1/app/version": {"version": outer.version},
+                        "/api/v1/queue/default/status": {"queue": {"in_progress": 0, "pending": 0}, "processor": {}}}.get(self.path)
+                data = json.dumps(body if body is not None else {"detail": "Not Found"}).encode()
+                self.send_response(200 if body is not None else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        http.server.ThreadingHTTPServer.allow_reuse_address = True
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port or 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class ServiceIdentity(unittest.TestCase):
+    def services(self, found):
+        s = gw.Services.__new__(gw.Services)          # no background thread: the test drives each pass
+        s.pins, s.lock, s.found, s.fails = [], threading.Lock(), found, {}
+        s.counters, s.ttft_hist, s.down, s.refreshed, s.last_full = {}, {}, {}, {}, time.time()
+        for f in found:
+            s.refreshed[f["_base"]] = time.time()
+        return s
+
+    def test_an_updated_service_shows_its_new_version_once_it_is_back(self):
+        inv = FakeInvoke("6.14.2")
+        base = "http://127.0.0.1:%d" % inv.port
+        s = self.services([{"kind": "invokeai", "name": "InvokeAI", "port": inv.port, "version": "6.14.2", "_base": base}])
+        try:
+            s._poll(); s._refresh()
+            self.assertEqual(s.snapshot()[0]["version"], "6.14.2")
+            self.assertNotIn("/api/v1/app/version", inv.hits)          # nothing to re-read while it just keeps running
+            inv.stop()                                                   # the update: stopped, upgraded, started again
+            s._poll(); s._refresh()
+            self.assertIn(base, s.down)
+            self.assertEqual(s.snapshot()[0]["version"], "6.14.2")
+            inv.version = "6.14.4"
+            inv.start()
+            time.sleep(1.6)
+            s._poll(); s._refresh()
+            self.assertEqual(s.snapshot()[0]["version"], "6.14.4")
+            self.assertNotIn(base, s.down)
+            n = inv.hits.count("/api/v1/app/version")
+            s._poll(); s._refresh()
+            self.assertEqual(inv.hits.count("/api/v1/app/version"), n)  # read once, not on every pass
+            self.assertFalse([h for h in inv.hits if h not in ("/api/v1/app/version", "/api/v1/queue/default/status")])
+        finally:
+            inv.stop()
+
+    def test_identity_is_also_re_read_now_and_then(self):
+        inv = FakeInvoke("7.0.0")
+        base = "http://127.0.0.1:%d" % inv.port
+        s = self.services([{"kind": "invokeai", "name": "InvokeAI", "port": inv.port, "version": "6.14.4", "_base": base}])
+        try:
+            s.refreshed[base] = time.time() - gw.REFRESH_SECONDS - 1
+            s._refresh()
+            self.assertEqual(s.snapshot()[0]["version"], "7.0.0")
+        finally:
+            inv.stop()
+
+    def test_what_each_kind_re_reads(self):
+        pages = {"/identity": '<MediaContainer size="0" machineIdentifier="x" version="1.43.0.1234-abc"></MediaContainer>',
+                 "/System/Info/Public": '{"ProductName": "Jellyfin Server", "Version": "10.12.0"}',
+                 "/api/version": "0.17.1-abc\n", "/v1/models": '{"data": [{"id": "new-model"}, {"id": "second"}, "junk"]}'}
+        with mock.patch.object(gw, "http_get", side_effect=lambda url, **kw: (200, pages["/" + url.split("//", 1)[1].split("/", 1)[1]])):
+            self.assertEqual(gw.refresh_identity("plex", "http://h:1"), {"version": "1.43.0.1234"})
+            self.assertEqual(gw.refresh_identity("jellyfin", "http://h:1"), {"version": "10.12.0"})
+            self.assertEqual(gw.refresh_identity("frigate", "http://h:1"), {"version": "0.17.1-abc"})
+            for kind in ("vllm", "llamacpp", "openai", "ollama"):
+                self.assertEqual(gw.refresh_identity(kind, "http://h:1"), {"models": ["new-model", "second"], "auth": False})
+        with mock.patch.object(gw, "http_get", return_value=(None, "")) as g:
+            for kind in ("invokeai", "plex", "jellyfin", "frigate", "vllm", "openai"):
+                self.assertEqual(gw.refresh_identity(kind, "http://h:1"), {})
+            self.assertEqual(gw.refresh_identity("comfyui", "http://h:1"), {})
+            self.assertEqual(gw.refresh_identity("custom", "http://h:1"), {})
+            self.assertEqual(g.call_count, 6)                            # comfyui and custom make no request
+        with mock.patch.object(gw, "http_get", return_value=(401, '{"error": "unauthorized"}')):
+            self.assertEqual(gw.refresh_identity("openai", "http://h:1"), {})   # a locked server keeps its "API key needed" state
 
 
 class FakeBroker:

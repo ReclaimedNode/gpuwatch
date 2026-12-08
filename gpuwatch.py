@@ -49,7 +49,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -660,6 +660,7 @@ def _env_float(name, default):
 
 RESCAN_SECONDS = max(60.0, _env_float("GPUWATCH_RESCAN_HOURS", 6) * 3600)   # full port scan interval
 CHECK_SECONDS = 30      # TCP liveness check of services already found
+REFRESH_SECONDS = 300   # re-read a known service's version / model list (one request to an endpoint it has)
 DROP_AFTER = 3          # failed checks before a service is dropped until the next full scan
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 KIND_LABEL = {"vllm": "vLLM", "llamacpp": "llama.cpp", "ollama": "Ollama", "openai": "OpenAI API",
@@ -867,6 +868,33 @@ def identify(base, key=None, loose=False):
     return None
 
 
+def refresh_identity(kind, base, key=None):
+    """What can change about a service we already know, without a rescan: its version after an update,
+    its models after a swap. One request to an endpoint that kind is known to have (so no 404 noise in
+    its log). Returns the fields to update; {} when there is nothing new to learn or it did not answer."""
+    if kind == "invokeai":
+        st, body = http_get(base + "/api/v1/app/version")
+        j = jload(body) if st == 200 else None
+        return {"version": str(j["version"])} if isinstance(j, dict) and "version" in j else {}
+    if kind == "plex":
+        st, body = http_get(base + "/identity")
+        m = re.search(r'<MediaContainer[^>]*\sversion="([^"]+)"', body) if st == 200 else None
+        return {"version": m.group(1).split("-")[0]} if m else {}
+    if kind == "jellyfin":
+        st, body = http_get(base + "/System/Info/Public")
+        j = jload(body) if st == 200 else None
+        return {"version": str(j["Version"])} if isinstance(j, dict) and j.get("Version") else {}
+    if kind == "frigate":
+        st, body = http_get(base + "/api/version")
+        return {"version": body.strip()[:20]} if st == 200 and body.strip() else {}
+    if kind in ("vllm", "llamacpp", "openai", "ollama"):
+        st, body = http_get(base + "/v1/models", key=key, timeout=2.0)
+        j = jload(body) if st == 200 else None
+        if isinstance(j, dict) and isinstance(j.get("data"), list):
+            return {"models": [str(m.get("id")) for m in j["data"] if isinstance(m, dict) and m.get("id")], "auth": False}
+    return {}
+
+
 class Services:
     """Finds model/image servers on this machine and polls their load.
 
@@ -875,6 +903,10 @@ class Services:
     found get a cheap TCP connect every CHECK_SECONDS, and one that stops listening is dropped after
     DROP_AFTER failed checks. A port that appears later is picked up by the next full scan (or when
     the hub restarts this agent, e.g. after the host list or pins change).
+
+    A known service's version and model list are re-read (refresh_identity: one request) every
+    REFRESH_SECONDS, and straight away when it comes back after not answering, so an updated or
+    restarted server shows what it runs now instead of what the last full scan saw.
     """
 
     def __init__(self, pins=None):
@@ -885,6 +917,8 @@ class Services:
         self.last_full = 0.0     # time the last full scan started
         self.counters = {}       # base -> (tokens, time)
         self.ttft_hist = {}      # base -> deque of (time, TTFT histogram buckets)
+        self.down = {}           # base -> when it last failed to answer; its identity is re-read once it is back
+        self.refreshed = {}      # base -> time its identity was last read
         threading.Thread(target=self._loop, daemon=True).start()
 
     def snapshot(self):
@@ -905,9 +939,33 @@ class Services:
                     self._check_alive()
                     last_check = time.time()
                 self._poll()
+                self._refresh()
             except Exception:
                 pass
             time.sleep(2)
+
+    def _refresh(self):
+        """Re-read the identity of services that just came back, or whose last read is old."""
+        with self.lock:
+            items = [(f["_base"], f.get("_key"), f["kind"]) for f in self.found]
+        now = time.time()
+        for base, key, kind in items:
+            failed = self.down.get(base)
+            if failed is not None and (base in self.fails or now - failed < 1.5):
+                continue                      # still not answering (its last check or poll just failed)
+            back = failed is not None
+            if not back and now - self.refreshed.get(base, 0) < REFRESH_SECONDS:
+                continue
+            upd = refresh_identity(kind, base, key)
+            if back and not upd and now - failed < 180:
+                continue                      # up but not serving its API yet: try again on the next pass
+            self.down.pop(base, None)
+            self.refreshed[base] = now
+            if upd:
+                with self.lock:
+                    for g in self.found:
+                        if g["_base"] == base:
+                            g.update(upd)
 
     def _check_alive(self):
         """TCP connect only (no HTTP) to each service already found."""
@@ -921,6 +979,7 @@ class Services:
                 socket.create_connection((u.hostname, port), timeout=1).close()
                 self.fails.pop(base, None)
             except OSError:
+                self.down[base] = time.time()
                 self.fails[base] = self.fails.get(base, 0) + 1
                 if self.fails[base] >= DROP_AFTER:
                     dropped.add(base)
@@ -988,6 +1047,8 @@ class Services:
         found.sort(key=lambda f: (f.get("port") or 0))
         self._diag["services"] = len(found)
         self._diag["last_scan"] = int(time.time())
+        self.down.clear()
+        self.refreshed = {f["_base"]: self.last_full for f in found}
         with self.lock:
             old = {f["_base"]: f for f in self.found}
             for f in found:   # keep last live numbers until the next poll
@@ -1006,6 +1067,7 @@ class Services:
         for f in items:
             base, key, kind = f["_base"], f.get("_key"), f["kind"]
             upd = {}
+            st = 0                # stays 0 for kinds that are not polled; None = the service did not answer
             if kind in ("vllm", "llamacpp"):
                 st, body = http_get(base + "/metrics", key=key, timeout=1.5)
                 if st == 200 and body:
@@ -1071,6 +1133,8 @@ class Services:
                 if isinstance(j, dict):
                     upd["running"] = len(j.get("queue_running") or [])
                     upd["queued"] = len(j.get("queue_pending") or [])
+            if st is None:
+                self.down[base] = time.time() # stopped answering (restart, update): _refresh re-reads it when it is back
             if upd:
                 with self.lock:
                     for g in self.found:

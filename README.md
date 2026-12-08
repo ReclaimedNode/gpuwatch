@@ -108,7 +108,7 @@ Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in
 
 | Variable | Default | |
 |---|---|---|
-| `GPUWATCH_RESCAN_HOURS` | `6` | full scan of listening ports for model servers; between scans only known services are checked (TCP connect) |
+| `GPUWATCH_RESCAN_HOURS` | `6` | full scan of listening ports for model servers; between scans only known services are checked (TCP connect), and their version and model list are re-read every 5 minutes and right after a restart |
 | `GPUWATCH_SKIP_PORTS` | none | extra comma-separated ports never probed (arr stack, FlareSolverr and similar are skipped by default) |
 
 The `data/` volume holds the hub's SSH key, known hosts, machine list, pins, the password hash, sign-in sessions (hashed) and the 24-hour history with the energy counters. Keep it private and back it up.

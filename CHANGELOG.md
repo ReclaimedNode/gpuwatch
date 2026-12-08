@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.2
+
+### Fixed
+- **A service kept showing its old version after an update.** A known service's version and model list were only read during the full scan (at connect, then every `GPUWATCH_RESCAN_HOURS`), so an updated InvokeAI, Plex, Jellyfin or Frigate, or a model server with a different model loaded, could show stale details for hours. They are now re-read as soon as the service comes back after a restart, and every 5 minutes otherwise, with a single request to an endpoint that service is known to have.
+
 ## 2.0.1
 
 ### Added
