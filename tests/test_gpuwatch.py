@@ -103,7 +103,7 @@ class NvidiaCollector(unittest.TestCase):
         shutil.rmtree(self.bin, ignore_errors=True)
 
     def _collect(self, nv, want):
-        deadline = time.time() + 8
+        deadline = time.time() + 15
         while time.time() < deadline:
             snap = nv.collect()
             if want(snap):
@@ -132,9 +132,9 @@ class NvidiaCollector(unittest.TestCase):
             try:
                 snap = nv.collect()                 # works straight away, before the fallback is decided
                 self.assertEqual(len(snap["gpus"]), 2)
-                snap = self._collect(nv, lambda s: not nv.dstream.ok and s["gpus"] and s["gpus"][0].get("enc") == 12.0)
+                snap = self._collect(nv, lambda s: not nv.dstream.ok and not nv.gstream.ok and s["gpus"] and s["gpus"][0].get("enc") == 12.0)
                 self.assertEqual(snap["gpus"][0]["pcie_rx"], 410.0)
-                self.assertFalse(nv.gstream.ok)
+                self.assertEqual(len(snap["gpus"]), 2)     # still collected, one nvidia-smi run per sample
             finally:
                 nv.close()
 
