@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.1
+
+### Added
+- The dashboard shows the running gpuwatch version next to its name in the toolbar. It follows the hub, so after an update an open page shows the new version within 15 seconds.
+
 ## 2.0.0
 
 ### Removed
