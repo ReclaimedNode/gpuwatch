@@ -2,6 +2,8 @@
 data/
 hosts.json
 auth.json
+sessions.json
+history.json
 .env
 *.bak
 __pycache__/

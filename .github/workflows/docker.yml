@@ -21,7 +21,17 @@ jobs:
         run: |
           python3 -m py_compile gpuwatch.py
           node -e "const s=require('fs').readFileSync('dashboard.html','utf8'); new Function(s.split('<script>')[1].split('</script>')[0]);"
-          sh -n docker/entrypoint.sh install.sh
+          sh -n docker/entrypoint.sh tests/fake-nvidia-smi
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: A release tag must match VERSION and have a changelog section
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v="$(python3 -c 'import re; print(re.search(r"^VERSION = \"(.+?)\"", open("gpuwatch.py").read(), re.M).group(1))')"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match VERSION $v in gpuwatch.py"; exit 1; }
+          grep -qx "## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -40,11 +50,13 @@ jobs:
             --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
             --security-opt no-new-privileges:true \
             -e GPUWATCH_DEMO_FLEET=1 -e GPUWATCH_PASSWORD=ci-test-passphrase -v gwdata:/data gpuwatch:test
-          for i in $(seq 1 30); do curl -fsS localhost:9180/healthz >/dev/null 2>&1 && break; sleep 1; done
+          up() { for i in $(seq 1 30); do curl -fsS localhost:9180/healthz >/dev/null 2>&1 && return 0; sleep 1; done; docker logs gw; return 1; }
+          up
           echo "-- anonymous requests are refused"
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:9180/config)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:9180/metrics)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Gpuwatch: 1' -H 'Content-Type: application/json' -d '{"hosts":[]}' localhost:9180/config)" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Gpuwatch: 1' -H 'Content-Type: application/json' -d '{"target":"10.0.0.30"}' localhost:9180/hostkey)" = 403
           echo "-- security headers"
           curl -s -D - -o /dev/null localhost:9180/login | tee /tmp/h
           grep -qi "content-security-policy: default-src 'none'; script-src 'sha256-" /tmp/h
@@ -54,11 +66,29 @@ jobs:
           curl -s -c jar -o /dev/null -d 'password=ci-test-passphrase' localhost:9180/login
           test "$(curl -s -b jar -o /dev/null -w '%{http_code}' localhost:9180/config)" = 200
           sleep 3
-          curl -s -b jar "localhost:9180/proxy/10.0.0.30/stats" | python3 -c "import json,sys; j=json.load(sys.stdin); assert len(j['gpus'])==4, j"
+          curl -s -b jar "localhost:9180/proxy/10.0.0.30/stats" | python3 -c "import json,sys; j=json.load(sys.stdin); assert len(j['gpus'])==4, j; assert j['energy_wh'] > 0, j"
+          curl -s -b jar "localhost:9180/proxy/10.0.0.30/long" | python3 -c "import json,sys; j=json.load(sys.stdin); assert j['step']==60, j"
+          curl -s -b jar localhost:9180/metrics | grep -q '^gpuwatch_build_info'
           echo "-- runs as nobody"
           docker top gw -eo pid,user,args | tee /tmp/top
           grep "gpuwatch.py" /tmp/top | awk '{print $2}' | grep -qx nobody
+          echo "-- a restart keeps sign-ins, the energy counter and the history file"
+          docker restart gw >/dev/null
+          up
+          test "$(curl -s -b jar -o /dev/null -w '%{http_code}' localhost:9180/config)" = 200
+          sleep 2
+          curl -s -b jar "localhost:9180/proxy/10.0.0.30/stats" | python3 -c "import json,sys; j=json.load(sys.stdin); assert j['energy_wh'] > 0.2, j"
+          docker exec gw sh -c 'test -s /data/history.json && test -s /data/sessions.json'
           docker logs gw
+
+      - name: Scan the image for known vulnerabilities
+        uses: anchore/scan-action@v7
+        with:
+          image: gpuwatch:test
+          fail-build: true
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -87,3 +117,19 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create the GitHub release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v h="## $v" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "gpuwatch $v" --notes-file notes.md

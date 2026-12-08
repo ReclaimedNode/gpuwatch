@@ -42,6 +42,10 @@
   .host.drop-before{box-shadow:0 -3px 0 0 var(--cyan)} .host.drop-after{box-shadow:0 3px 0 0 var(--cyan)}
   .hh .svcs{grid-column:2 / -1;display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
   .hh .svcs:empty{display:none}
+  .hh .fix{grid-column:2 / -1;font-size:12px;white-space:normal;cursor:default}
+  .hh .fix[hidden]{display:none}
+  .hh .fix button{margin-left:8px;font:inherit;color:var(--yellow);background:#2a2410;border:1px solid #5a4c1a;border-radius:4px;padding:1px 8px;cursor:pointer}
+  .hh .fix button:hover{border-color:var(--yellow)}
   .chip{font-size:12px;padding:2px 9px;border-radius:5px;background:#1b222b;border:1px solid #2b343f;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   .chip b{font-weight:bold;color:var(--cyan);margin-right:4px}
   .chip i{font-style:normal;color:var(--dim)}
@@ -96,6 +100,7 @@
   .devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(600px,1fr));gap:10px 28px}
   .dev{white-space:pre;overflow:visible}
   .note{color:var(--dim);margin-top:6px;white-space:pre-wrap}
+  .eff{color:var(--dim);margin-top:8px} .eff b{color:var(--fg);font-weight:normal} .eff:empty{display:none}
   .charts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
   .chart{flex:1 1 230px;min-width:210px;height:180px}
   .chart canvas{width:100%;height:100%;display:block}
@@ -178,6 +183,7 @@
   .gtot .prow{margin-top:8px}
   .whist{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
   .whist .chart{flex:1 1 240px;min-width:220px;height:150px;background:#fff;border-radius:14px;padding:6px}
+  .whist .chart[hidden]{display:none}
   details.wproc{margin-top:14px;background:#fff;border-radius:14px;padding:8px 12px}
   details.wproc summary{cursor:pointer;color:#6b7385;font-weight:600;font-size:12px;letter-spacing:.05em}
   details.wproc table{width:100%;border-collapse:collapse;margin-top:6px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;table-layout:fixed}
@@ -209,7 +215,8 @@
     </select>
   </label>
   <label>graph
-    <select id="win"><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option></select>
+    <select id="win"><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option>
+      <option value="3600">1 hour</option><option value="21600">6 hours</option><option value="86400">24 hours</option></select>
   </label>
   <label><input type="checkbox" id="compact"> compact</label>
   <button id="expAll">Expand all</button><button id="colAll">Collapse all</button>
@@ -220,9 +227,9 @@
 </div>
 <div id="keyPanel" class="keyp" hidden>
   <div class="row addrow"><span class="c">Add machine</span>
-    <input id="addHost" type="text" placeholder="add host  e.g. 192.168.1.50 or host:9180" autocomplete="off">
+    <input id="addHost" type="text" placeholder="add machine  e.g. 192.168.1.50 or user@192.168.1.51" autocomplete="off">
     <button id="addBtn">Add</button><span class="d">· remove a machine with its ✕ while this panel is open</span></div>
-  <div class="hubkey" hidden>
+  <div class="hubkey">
   <div><span class="c">Hub public key</span> <span class="d">— authorize it on each machine for the SSH user the hub logs in as</span></div>
   <pre id="pubkey"></pre>
   <div class="d">Run on each machine, as the account the hub logs in as. The key only works from the hub's address, can't forward ports or open a terminal, and can only start the collector:</div>
@@ -233,6 +240,7 @@
   <div><span class="c">API token</span> <span class="d">— for Prometheus (/metrics) and the Homepage widget (/api/summary), sent as "Authorization: Bearer &lt;token&gt;"</span></div>
   <pre id="apiTok"></pre>
   <div class="row"><button id="copyTok">Copy token</button></div>
+  <div id="mqttBox" hidden><span class="c">Home Assistant (MQTT)</span> <span id="mqttSt" class="d"></span></div>
   </div>
   <div class="pins" id="pinsBox" hidden>
     <div><span class="c">Pinned services</span> <span class="d">— optional. Services are found automatically; pin one that's missed or needs an API key. URL is as seen from that machine.</span></div>
@@ -252,12 +260,13 @@
 
 <script>
 (() => {
-  const DEFAULT_PORT = 9180, KEEP = 905;            // seconds of history kept in the browser
+  const KEEP = 905;                                  // seconds of per-sample history kept in the browser
   let WINDOW = 60;                                   // seconds shown in the graphs
+  const LONG = () => WINDOW > 900;                   // 1 h and up: drawn from the hub's one-minute history
   const GiB = 1073741824, MiB = 1048576;
   const S = {
-    hosts: [], served: false, mode: 'direct', pubkey: '', sshUser: '', interval: 1000,
-    data: {}, hist: {}, inflight: {}, expanded: {}, el: {}, timer: null
+    hosts: [], pubkey: '', sshUser: '', interval: 1000,
+    data: {}, hist: {}, long: {}, inflight: {}, expanded: {}, el: {}, timer: null
   };
 
   // ---------- storage (best effort) ----------
@@ -268,20 +277,24 @@
 
   // ---------- helpers ----------
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-  function normHost(h){
-    h = (h || '').trim().replace(/^(https?|ssh):\/\//, '').split('/')[0];
-    if (!h) return '';
-    if (S.mode === 'hub') return h;            // SSH target: [user@]host[:port]
-    if (h.startsWith('[')) return h.includes(']:') ? h : h + ':' + DEFAULT_PORT;
-    return (h.split(':').length === 2) ? h : h + ':' + DEFAULT_PORT;
-  }
-  const url = (h, ep) => S.served ? `/proxy/${encodeURIComponent(h)}/${ep}` : `http://${h}/${ep}`;
+  // a machine is an SSH target: [user@]host[:port]
+  const normHost = h => (h || '').trim().replace(/^(https?|ssh):\/\//, '').split('/')[0];
+  const url = (h, ep) => `/proxy/${encodeURIComponent(h)}/${ep}`;
   const gi = b => b == null ? 'N/A' : (b / GiB).toFixed(3) + 'Gi';
   const gi1 = b => b == null ? 'N/A' : (b / GiB).toFixed(1) + 'Gi';
   const pad = (s, n) => { s = String(s); return s.length >= n ? s : s + ' '.repeat(n - s.length); };
   const lpad = (s, n) => { s = String(s); return s.length >= n ? s : ' '.repeat(n - s.length) + s; };
   const val = (v, unit, w) => lpad(v == null ? 'N/A' : Math.round(v) + unit, w);
   const id = h => 'h_' + h.replace(/[^\w]/g, '_');
+  const fmtWh = wh => wh == null ? 'N/A' : wh >= 1000 ? (wh / 1000).toFixed(2) + ' kWh' : Math.round(wh) + ' Wh';
+  const fmtEff = (tps, w) => (tps > 0 && w > 0) ? (tps / w).toFixed(tps / w >= 1 ? 2 : 3) + ' tok/s per W' : null;
+  const sinceDay = t => t ? new Date(t * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+  // what a machine is doing right now, summed over its GPUs and model servers
+  function nodeNow(j){
+    const pows = (j.gpus || []).map(g => g.power).filter(v => v != null);
+    const tps = (j.services || []).reduce((a, x) => a + (x.tps || 0), 0);
+    return {power: pows.length ? pows.reduce((a, b) => a + b, 0) : null, tps};
+  }
   // write only when the content changed, so a refresh leaves everything else (scroll position, selection, hover) alone
   function setHTML(el, html){ if (el && el._h !== html) { el.innerHTML = html; el._h = html; } }
   function setText(el, t){ t = String(t); if (el && el._t !== t) { el.textContent = t; el._t = t; } }
@@ -304,6 +317,7 @@
     j = (j && typeof j === 'object') ? j : {};
     const h = j.host || {};
     const o = {kind: strOr(j.kind, 20), hostname: strOr(j.hostname, 80), error: strOr(j.error, 300), power_metrics: !!j.power_metrics,
+               energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
                host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total)}};
     o.gpus = (Array.isArray(j.gpus) ? j.gpus : []).slice(0, 16).map((g, i) => {
       g = g || {};
@@ -313,6 +327,7 @@
         temp: numOr(g.temp), power: numOr(g.power), power_limit: numOr(g.power_limit), fan: numOr(g.fan),
         clock_gr: numOr(g.clock_gr), clock_mem: numOr(g.clock_mem), thermal: g.thermal == null ? null : strOr(g.thermal, 20)};
       if ('pcie_rx' in g) { r.pcie_rx = numOr(g.pcie_rx); r.pcie_tx = numOr(g.pcie_tx); }
+      if ('enc' in g) { r.enc = numOr(g.enc); r.dec = numOr(g.dec); }
       return r;
     });
     o.procs = (Array.isArray(j.procs) ? j.procs : []).slice(0, 64).map(p => (p = p || {}, {
@@ -340,7 +355,7 @@
       reauth();
       const er = new Error('sign-in expired, reloading…'); er.known = true; throw er;
     }
-    if (r.status === 401 && S.served) { location.href = '/login'; throw new Error('signed out'); }
+    if (r.status === 401) { location.href = '/login'; throw new Error('signed out'); }
     return r;
   }
   // reload so the proxy can sign the browser in again; at most once a minute, so a proxy that keeps redirecting can't loop it
@@ -353,51 +368,46 @@
   }
 
   // ---------- host list ----------
+  function showMqtt(m){
+    const box = document.getElementById('mqttBox');
+    box.hidden = !m;
+    if (!m) return;
+    document.getElementById('mqttSt').innerHTML = m.connected
+      ? `<span class="g">●</span> publishing to ${esc(m.broker)} under <b>${esc(m.prefix)}/</b>` + (m.discovery ? ' · discovery on' : ' · discovery off')
+      : `<span class="r">●</span> ${esc(m.broker)}: ${esc(m.error || 'not connected')}`;
+  }
   async function loadHosts(){
-    const qp = new URLSearchParams(location.search).get('hosts');
-    if (location.protocol.startsWith('http')) {
-      try {
-        const r = await fetch('/config', {cache:'no-store', credentials:'same-origin'});
-        if (r.status === 401) { location.href = '/login'; return; }
-        if (r.ok) {
-          const j = await r.json();
-          if (Array.isArray(j.hosts)) {
-            S.served = true; S.mode = j.mode || 'agent'; S.pubkey = j.pubkey || ''; S.sshUser = j.ssh_user || '';
-            S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
-            S.hosts = j.hosts.map(normHost).filter(Boolean);
-          }
+    try {
+      const r = await fetch('/config', {cache:'no-store', credentials:'same-origin'});
+      if (r.status === 401) { location.href = '/login'; return; }
+      if (r.ok) {
+        const j = await r.json();
+        if (Array.isArray(j.hosts)) {
+          S.pubkey = j.pubkey || ''; S.sshUser = j.ssh_user || '';
+          S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
+          S.hosts = j.hosts.map(normHost).filter(Boolean);
+          showMqtt(j.mqtt);
         }
-      } catch(e) {}
-    }
-    if (!S.served) S.hosts = store.get('hosts', []);
-    if (qp) for (const h of qp.split(',').map(normHost).filter(Boolean)) if (!S.hosts.includes(h)) S.hosts.push(h);
-    document.getElementById('mode').textContent = S.mode === 'hub'
-      ? `hub · agentless over SSH (default user ${S.sshUser})`
-      : S.served ? 'host list saved on this agent · polling through it'
-                 : 'host list saved in this browser · polling agents directly';
-    if (S.mode === 'hub') {
-      document.getElementById('addHost').placeholder = `add machine  e.g. 192.168.1.50 or ${S.sshUser === 'root' ? 'gpuwatch' : 'root'}@192.168.1.51`;
-      document.querySelector('#keyPanel .hubkey').hidden = false;
-      document.getElementById('pubkey').textContent = S.pubkey;
-      const from = S.hubIp ? `from="${S.hubIp},172.16.0.0/12",` : '';
-      const line = `${from}restrict,command="python3 - --stream --interval 1" ${S.pubkey}`;
-      document.getElementById('authCmd').textContent =
-        `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
-      document.getElementById('sudoCmd').textContent =
-        `echo "$USER ALL=(root) NOPASSWD: /usr/bin/powermetrics --samplers gpu_power\\,thermal -i 1000 -n 1" | sudo tee /etc/sudoers.d/gpuwatch >/dev/null && sudo chmod 440 /etc/sudoers.d/gpuwatch && sudo visudo -cf /etc/sudoers.d/gpuwatch`;
-      document.getElementById('apiTok').textContent = S.apiToken;
-      document.getElementById('logoutBtn').hidden = false;
-    }
+      }
+    } catch(e) {}
+    document.getElementById('mode').textContent = `agentless over SSH (default user ${S.sshUser})`;
+    document.getElementById('addHost').placeholder = `add machine  e.g. 192.168.1.50 or ${S.sshUser === 'root' ? 'gpuwatch' : 'root'}@192.168.1.51`;
+    document.getElementById('pubkey').textContent = S.pubkey;
+    const from = S.hubIp ? `from="${S.hubIp},172.16.0.0/12",` : '';
+    const line = `${from}restrict,command="python3 - --stream --interval 1" ${S.pubkey}`;
+    document.getElementById('authCmd').textContent =
+      `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+    document.getElementById('sudoCmd').textContent =
+      `echo "$USER ALL=(root) NOPASSWD: /usr/bin/powermetrics --samplers gpu_power\\,thermal -i 1000 -n 1" | sudo tee /etc/sudoers.d/gpuwatch >/dev/null && sudo chmod 440 /etc/sudoers.d/gpuwatch && sudo visudo -cf /etc/sudoers.d/gpuwatch`;
+    document.getElementById('apiTok').textContent = S.apiToken;
+    document.getElementById('logoutBtn').hidden = false;
   }
   async function saveHosts(){
-    store.set('hosts', S.hosts);
-    if (S.served) {
-      try {
-        const r = await api('/config', {method:'POST', headers:{'Content-Type':'application/json'},
-                                        body: JSON.stringify({hosts: S.hosts})});
-        if (r.ok) { const j = await r.json(); S.hosts = j.hosts; if (j.pins) S.pins = j.pins; }
-      } catch(e) {}
-    }
+    try {
+      const r = await api('/config', {method:'POST', headers:{'Content-Type':'application/json'},
+                                      body: JSON.stringify({hosts: S.hosts})});
+      if (r.ok) { const j = await r.json(); S.hosts = j.hosts; if (j.pins) S.pins = j.pins; }
+    } catch(e) {}
   }
   async function addHost(raw){
     const list = raw.split(/[\s,]+/).map(normHost).filter(Boolean);
@@ -407,7 +417,7 @@
   }
   async function removeHost(h){
     S.hosts = S.hosts.filter(x => x !== h);
-    delete S.data[h]; delete S.hist[h];
+    delete S.data[h]; delete S.hist[h]; delete S.long[h];
     closeWin(h);
     await saveHosts(); build();
   }
@@ -416,9 +426,7 @@
   function build(){
     const root = document.getElementById('hosts');
     if (!S.hosts.length) {
-      root.innerHTML = S.mode === 'hub'
-        ? `<div class="empty">No machines yet.\n\n1. Click "Manage machines" above and run the command it shows on each machine (as the SSH user).\n2. Add the machine above:  192.168.1.50   or   user@192.168.1.51\n   Several at once works too, separated by commas.</div>`
-        : `<div class="empty">No machines yet.\n\nInstall the agent on each box (see README), then add its IP above.\nSeveral at once works too:  192.168.1.50, 192.168.1.51, 192.168.1.52</div>`;
+      root.innerHTML = `<div class="empty">No machines yet.\n\n1. Click "Manage machines" above and run the command it shows on each machine (as the SSH user).\n2. Add the machine above:  192.168.1.50   or   user@192.168.1.51\n   Several at once works too, separated by commas.</div>`;
       S.el = {};
       return;
     }
@@ -443,8 +451,9 @@
             <div class="st d">connecting…</div>
             <span class="acts"><span class="op" title="open in a window">⧉</span><span class="rm" title="remove this machine">✕</span></span>
             <div class="svcs"></div>
+            <div class="fix" hidden></div>
           </div>
-          <div class="body"><div class="devs"></div><div class="note"></div><div class="charts"></div>
+          <div class="body"><div class="devs"></div><div class="eff"></div><div class="note"></div><div class="charts"></div>
             <table class="procs"><colgroup><col style="width:9ch"><col style="width:12ch"><col style="width:5ch"><col style="width:9ch"><col style="width:17ch"><col style="width:8ch"><col style="width:11ch"><col></colgroup><tbody></tbody></table></div>`;
         sec.querySelector('.hh').onclick = () => setExpanded(h, !S.expanded[h]);
         wireDrag(sec, h);
@@ -454,7 +463,9 @@
         e = { sec, hh: q('.hh'), hn: q('.hn'), addr: q('.addr'), st: q('.st'), badge: q('.badge-c'),
               gv: q('.gpu .gv'), gsegs: q('.gpu .segs'), mv: q('.mem .mv'), mfill: q('.mem .fill'), mf: q('.mem .mf'),
               mlab: q('.mem .mlab'), pw: q('.pw'), sy: q('.sy'), err: q('.hh .err'), svcs: q('.hh .svcs'),
-              devs: q('.devs'), note: q('.note'), charts: q('.charts'), tbody: q('tbody'), canv: {} };
+              devs: q('.devs'), eff: q('.eff'), note: q('.note'), charts: q('.charts'), tbody: q('tbody'), canv: {},
+              fix: q('.hh .fix') };
+        e.fix.onclick = ev => ev.stopPropagation();
       }
       keep[h] = e;
       frag.appendChild(e.sec);
@@ -501,7 +512,8 @@
       L2 = `<span class="c">GPU</span> ${pad(mhz(g.clock_gr), 8)} <span class="c">MEM</span> ${pad(mhz(g.clock_mem), 8)} ` +
            `<span class="c">TEMP</span> ${temp}${' '.repeat(Math.max(1, 6 - (g.temp == null ? 3 : String(Math.round(g.temp)).length + 2)))}` +
            `<span class="c">FAN</span> ${pad(g.fan == null ? 'N/A' : Math.round(g.fan) + '%', 5)} ` +
-           `<span class="c">POW</span> ${val(g.power, '', 3)} / ${g.power_limit == null ? 'N/A' : Math.round(g.power_limit)} W`;
+           `<span class="c">POW</span> ${val(g.power, '', 3)} / ${g.power_limit == null ? 'N/A' : Math.round(g.power_limit)} W` +
+           ((g.enc != null || g.dec != null) ? `  <span class="c">ENC</span> ${pad(g.enc == null ? 'N/A' : Math.round(g.enc) + '%', 4)} <span class="c">DEC</span> ${g.dec == null ? 'N/A' : Math.round(g.dec) + '%'}` : '');
     }
     const util = g.util == null ? null : g.util;
     const memFrac = (g.mem_used != null && g.mem_total) ? g.mem_used / g.mem_total : 0;
@@ -529,6 +541,12 @@
       : waiting ? `<span class="y">● connecting…</span>`
       : `<span class="r">● ${esc(d.err || 'offline')}</span>` + (d.lastOk ? `<br><span class="d">last seen ${new Date(d.lastOk).toLocaleTimeString()}</span>` : '');
     e.st.title = d.ok ? '' : (d.err || '');
+    const hk = !d.ok && /host key changed/i.test(d.err || '');
+    if (e.fix._on !== hk) {
+      e.fix._on = hk; e.fix.hidden = !hk;
+      e.fix.innerHTML = hk ? `<span class="y">This machine's SSH host key is not the one the hub pinned.</span> <span class="d">Expected after a reinstall or new hardware. If neither happened, something else may be answering at this address.</span><button>Trust new host key</button>` : '';
+      if (hk) e.fix.querySelector('button').onclick = ev => trustHostKey(h, ev.target);
+    }
     e.sec.classList.toggle('nodata', !j);
     if (!j) {
       e.err.textContent = waiting ? 'connecting…' : (d.err || 'offline');
@@ -543,6 +561,11 @@
     setHTML(e.devs, gpus.length
       ? gpus.map(g => `<div class="dev">${devLines(g, j.kind)}</div>`).join('')
       : `<div class="dev d">${j.kind === 'error' ? 'collector error: ' + esc(j.error) : 'No supported GPU found on this machine (host stats only).'}</div>`);
+    const nn = nodeNow(j), eff = fmtEff(nn.tps, nn.power);
+    setHTML(e.eff, (j.energy_wh == null && nn.power == null) ? '' :
+      `GPU power <b>${nn.power == null ? 'N/A' : Math.round(nn.power) + ' W'}</b>` +
+      (j.energy_wh != null ? ` · energy <b>${fmtWh(j.energy_wh)}</b> since ${esc(sinceDay(j.energy_since))}` : '') +
+      (nn.tps > 0 ? ` · <b>${nn.tps.toFixed(1)} tok/s</b>` : '') + (eff ? ` · efficiency <b>${eff}</b>` : ''));
     e.note.textContent = j.kind === 'apple'
       ? 'Apple Silicon has no per-process GPU memory accounting: processes below are the top users of unified memory (footprint).' +
         (j.power_metrics ? '' : '  Clock/power need powermetrics: run as root, or allow passwordless sudo for /usr/bin/powermetrics (see README).')
@@ -550,6 +573,7 @@
 
     // charts
     const want = gpus.map(g => String(g.index));
+    if (LONG() && gpus.length) want.push('node');
     if (Object.keys(e.canv).join() !== want.join()) {
       e.charts.innerHTML = ''; e.canv = {};
       for (const k of want) {
@@ -558,7 +582,11 @@
         e.charts.appendChild(div); e.canv[k] = cv;
       }
     }
-    for (const k of want) drawChart(e.canv[k], 'GPU' + k, (S.hist[h] || {})[k] || []);
+    const lg = S.long[h] || {gpus: {}, node: []};
+    for (const k of want) {
+      if (k === 'node') drawNode(e.canv[k], lg.node);
+      else drawChart(e.canv[k], 'GPU' + k, (S.hist[h] || {})[k] || [], false, lg.gpus[k] || []);
+    }
 
     // processes
     const procs = j.procs || [];
@@ -638,7 +666,7 @@
 
   function renderTotals(){
     const box = document.getElementById('totals');
-    let on = 0, gpus = 0, used = 0, tot = 0, pw = 0, pwKnown = false, run = 0, que = 0, tps = 0;
+    let on = 0, gpus = 0, used = 0, tot = 0, pw = 0, pwKnown = false, run = 0, que = 0, tps = 0, wh = 0, whKnown = false, since = 0;
     for (const h of S.hosts) {
       const d = S.data[h];
       if (!d || !d.ok || !d.j) continue;
@@ -648,6 +676,7 @@
         if (g.power != null) { pw += g.power; pwKnown = true; }
       }
       for (const s of d.j.services || []) { run += s.running || 0; que += s.queued || 0; tps += s.tps || 0; }
+      if (d.j.energy_wh != null) { wh += d.j.energy_wh; whKnown = true; if (d.j.energy_since && (!since || d.j.energy_since < since)) since = d.j.energy_since; }
     }
     if (!S.hosts.length) { box.innerHTML = ''; return; }
     const pct = tot ? Math.round(100 * used / tot) : 0;
@@ -658,8 +687,10 @@
         `<span class="segs" style="display:flex"><span class="track mem" style="display:block"><span class="fill" style="display:block;background:var(--green);width:${pct}%"></span></span></span></span>` +
         `<span style="font-size:11px;color:var(--dim)">${gi1(Math.max(0, tot - used))} free · ${pct}%</span></div>` +
       `<div class="t"><span>GPU POWER</span><span>${pwKnown ? Math.round(pw) + ' W' : 'N/A'}</span></div>` +
+      (whKnown ? `<div class="t" title="GPU energy counted by the hub since ${esc(sinceDay(since))}"><span>GPU ENERGY</span><span>${fmtWh(wh)}</span></div>` : '') +
       `<div class="t"><span>REQUESTS</span><span>${Math.round(run)} running${que ? ' · ' + Math.round(que) + ' queued' : ''}</span></div>` +
-      `<div class="t"><span>GENERATING</span><span>${tps ? tps.toFixed(1) + ' tok/s' : '—'}</span></div>`;
+      `<div class="t"><span>GENERATING</span><span>${tps ? tps.toFixed(1) + ' tok/s' : '—'}</span></div>` +
+      `<div class="t" title="tokens per second for each watt the GPUs draw"><span>EFFICIENCY</span><span>${fmtEff(tps, pwKnown ? pw : 0) || '—'}</span></div>`;
   }
 
   // drag the ⠿ handle to reorder machines; order is saved with the host list
@@ -697,7 +728,6 @@
   // pinned services (hub mode)
   function renderPins(){
     const box = document.getElementById('pinsBox');
-    if (S.mode !== 'hub') { box.hidden = true; return; }
     box.hidden = false;
     const sel = document.getElementById('pinHost'), cur = sel.value;
     sel.innerHTML = S.hosts.map(h => `<option value="${esc(h)}">${esc((S.data[h] && S.data[h].j && S.data[h].j.hostname) || h)} (${esc(h)})</option>`).join('');
@@ -773,8 +803,14 @@
                      `<span class="k">RAM</span>${ho.mem_total ? gi1(ho.mem_used) + ' / ' + gi1(ho.mem_total) : 'N/A'}`;
   }
 
-  function drawChart(cv, label, pts, light){
-    const C = light ? {txt:'#5b6472', box:'#c9cfdb', u:'#7c83e8', m:'#4fbfae'} : {txt:'#e4e4e4', box:'#cfcfcf', u:'#3cc8e6', m:'#e6d24a'};
+  const fmtSpan = s => s === 0 ? '0' : s < 60 ? s + 's'
+    : s < 3600 ? (s % 60 ? Math.floor(s / 60) + 'm' + String(Math.round(s % 60)).padStart(2, '0') : s / 60 + 'm')
+    : (s % 3600 ? (s / 3600).toFixed(1) : s / 3600) + 'h';
+  const palette = light => light ? {txt:'#5b6472', box:'#c9cfdb', u:'#7c83e8', m:'#4fbfae', t:'#e8a33d', p:'#e8a33d'}
+                                 : {txt:'#e4e4e4', box:'#cfcfcf', u:'#3cc8e6', m:'#e6d24a', t:'#e05ad6', p:'#e6d24a'};
+  // series: [{name, color, pts, idx, max}] listed in legend order; max defaults to 100 (a percent axis)
+  function drawLines(cv, series, light, pctAxis){
+    const C = palette(light);
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth, h = cv.clientHeight;
     if (!w || !h) return;
@@ -789,38 +825,50 @@
     const pw = w - L - R, ph = h - T - B;
     // axes
     x.fillStyle = C.txt; x.textAlign = 'right'; x.textBaseline = 'middle';
-    for (const v of [100, 75, 50, 25, 0]) x.fillText(String(v), L - 5, T + ph * (1 - v / 100));
+    if (pctAxis) for (const v of [100, 75, 50, 25, 0]) x.fillText(String(v), L - 5, T + ph * (1 - v / 100));
     x.strokeStyle = C.box; x.lineWidth = 1;
     x.strokeRect(L + .5, T + .5, pw - 1, ph - 1);
     x.textAlign = 'center'; x.textBaseline = 'top';
-    for (let i = 0; i <= 4; i++) {
-      const s = WINDOW - i * WINDOW / 4;
-      const lbl = s === 0 ? '0' : s < 60 ? s + 's' : (s % 60 ? Math.floor(s / 60) + 'm' + String(Math.round(s % 60)).padStart(2, '0') : s / 60 + 'm');
-      x.fillText(lbl, L + pw * i / 4, T + ph + 3);
-    }
+    for (let i = 0; i <= 4; i++) x.fillText(fmtSpan(WINDOW - i * WINDOW / 4), L + pw * i / 4, T + ph + 3);
     // legend
     x.textAlign = 'left'; x.textBaseline = 'top';
-    x.fillStyle = C.u; x.fillText(label + ' %', L + 6, T + 4);
-    x.fillStyle = C.m; x.fillText(label + ' mem%', L + 6, T + 19);
-    // series
+    series.forEach((sr, i) => { x.fillStyle = sr.color; x.fillText(sr.name, L + 6, T + 4 + 15 * i); });
+    // lines, last one in the legend at the back
     const now = Date.now();
-    const line = (idx, color) => {
-      x.beginPath(); x.strokeStyle = color; x.lineWidth = 1.6;
+    x.save(); x.beginPath(); x.rect(L + 1, T + 1, pw - 2, ph - 2); x.clip();
+    for (const sr of series.slice().reverse()) {
+      const top = sr.max || 100;
+      x.beginPath(); x.strokeStyle = sr.color; x.lineWidth = 1.6;
       let started = false;
-      for (const p of pts) {
-        const v = p[idx];
+      for (const p of sr.pts) {
+        const v = p[sr.idx];
         if (v == null) { started = false; continue; }
         const age = (now - p[0]) / 1000;
         if (age > WINDOW) continue;
-        const px = L + pw * (1 - age / WINDOW), py = T + ph * (1 - Math.max(0, Math.min(100, v)) / 100);
+        const px = L + pw * (1 - age / WINDOW), py = T + ph * (1 - Math.max(0, Math.min(top, v)) / top);
         if (!started) { x.moveTo(px, py); started = true; } else x.lineTo(px, py);
       }
       x.stroke();
-    };
-    x.save(); x.beginPath(); x.rect(L + 1, T + 1, pw - 2, ph - 2); x.clip();
-    line(2, C.m);
-    line(1, C.u);
+    }
     x.restore();
+  }
+  // one GPU: utilization and memory; over an hour or more also its temperature
+  function drawChart(cv, label, pts, light, lpts){
+    const C = palette(light);
+    if (!LONG()) return drawLines(cv, [{name: label + ' %', color: C.u, pts, idx: 1}, {name: label + ' mem%', color: C.m, pts, idx: 2}], light, true);
+    const sr = [{name: label + ' %', color: C.u, pts: lpts, idx: 1}, {name: label + ' mem%', color: C.m, pts: lpts, idx: 2}];
+    if (lpts.some(p => p[4] != null)) sr.push({name: label + ' temp °C', color: C.t, pts: lpts, idx: 4});
+    drawLines(cv, sr, light, true);
+  }
+  // the whole machine over an hour or more: GPU power and tok/s, each scaled to its own peak in the window
+  function drawNode(cv, pts, light){
+    const C = palette(light), now = Date.now();
+    const peak = idx => Math.max(0, ...pts.filter(p => (now - p[0]) / 1000 <= WINDOW && p[idx] != null).map(p => p[idx]));
+    const pk = peak(1), tk = peak(2), sr = [];
+    if (pts.some(p => p[1] != null)) sr.push({name: `GPU power · peak ${Math.round(pk)} W`, color: C.p, pts, idx: 1, max: pk * 1.1 || 1});
+    if (pts.some(p => p[2] != null)) sr.push({name: `tok/s · peak ${tk.toFixed(1)}`, color: C.u, pts, idx: 2, max: tk * 1.1 || 1});
+    if (!sr.length) sr.push({name: 'no power or tok/s history yet', color: C.txt, pts: [], idx: 1});
+    drawLines(cv, sr, light, false);
   }
 
   // ---------- polling ----------
@@ -852,6 +900,31 @@
       }
     } catch(e) {}
   }
+  // the hub's 24 h history (one point a minute), fetched when a long graph window is selected and once a minute after
+  async function fetchLong(h){
+    try {
+      const r = await fetch(url(h, 'long'), {cache:'no-store', credentials:'same-origin'});
+      if (!r.ok) return;
+      const j = await r.json(), now = Date.now(), out = {gpus: {}, node: []};
+      const conv = (pts, n) => (Array.isArray(pts) ? pts : []).filter(Array.isArray).slice(-1500)
+        .map(p => [now - (numOr(p[0]) || 0) * 1000].concat(Array.from({length: n}, (_, i) => numOr(p[i + 1]))));
+      for (const [k, pts] of Object.entries((j && j.gpus) || {})) if (/^\d{1,2}$/.test(k)) out.gpus[k] = conv(pts, 4);
+      out.node = conv(j && j.node, 2);
+      S.long[h] = out;
+      render(h); drawWin(h);
+    } catch(e) {}
+  }
+  function refreshLong(){ if (LONG()) for (const h of S.hosts) fetchLong(h); }
+  // forgetting a pinned host key asks via a second click, like removing a machine
+  async function trustHostKey(h, btn){
+    if (!btn._armed) {
+      btn._armed = true; btn.textContent = 'Click again to trust the new key';
+      setTimeout(() => { btn._armed = false; btn.textContent = 'Trust new host key'; }, 4000);
+      return;
+    }
+    btn.disabled = true; btn.textContent = 'reconnecting…';
+    try { await api('/hostkey', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({target: h})}); } catch(e) {}
+  }
   async function poll(h){
     if (S.inflight[h]) return;
     S.inflight[h] = true;
@@ -860,8 +933,7 @@
     const t0 = performance.now();
     const prev = S.data[h] || {};
     try {
-      const r = S.served ? await api(url(h, 'stats'), {signal: ctrl.signal, cache: 'no-store'})
-                         : await fetch(url(h, 'stats'), {signal: ctrl.signal, cache: 'no-store'});
+      const r = await api(url(h, 'stats'), {signal: ctrl.signal, cache: 'no-store'});
       if (!r.ok) {
         let msg = r.status === 403 ? 'not in host list' : r.status === 502 ? 'unreachable' : 'HTTP ' + r.status;
         try { const b = await r.json(); if (b && b.error) msg = strOr(b.error, 300); } catch(e) {}
@@ -871,7 +943,7 @@
       const firstTime = !prev.lastOk;
       S.data[h] = {ok: true, j, ms: performance.now() - t0, lastOk: Date.now()};
       pushHist(h, j);
-      if (firstTime) seedHistory(h);
+      if (firstTime) { seedHistory(h); if (LONG()) fetchLong(h); }
     } catch(err) {
       S.data[h] = Object.assign({}, prev, {ok: false, err: err.name === 'AbortError' ? 'timeout' : (err.known ? err.message : 'unreachable')});
     } finally {
@@ -1043,10 +1115,12 @@
           ${gpus.length ? `<div class="gtot">
             <div class="prow"><span>${apple ? 'GPU MEMORY' : 'GPU VRAM'}</span><span data-k="memtxt"></span></div><div class="pbar"><i data-k="membar"></i></div>
             <div class="prow"><span>POWER</span><span data-k="powtxt"></span></div><div class="pbar g"><i data-k="powbar"></i></div>
+            <div class="prow"><span>ENERGY</span><span data-k="entxt"></span></div>
+            <div class="prow"><span>EFFICIENCY</span><span data-k="efftxt"></span></div>
           </div>` : ''}
         </div>
       </div>
-      <div class="whist">${gpus.map(() => '<div class="chart"><canvas style="width:100%;height:100%"></canvas></div>').join('')}</div>
+      <div class="whist">${gpus.map(() => '<div class="chart"><canvas style="width:100%;height:100%"></canvas></div>').join('')}${gpus.length ? '<div class="chart nodec" hidden><canvas style="width:100%;height:100%"></canvas></div>' : ''}</div>
       <details class="wproc"><summary data-k="psum"></summary>
         <table><colgroup><col style="width:9ch"><col style="width:11ch"><col style="width:5ch"><col style="width:13ch"><col style="width:7ch"><col></colgroup>
         <thead><tr><th>PID</th><th>USER</th><th>DEV</th><th>${apple ? 'MEM' : 'GPU MEM'}</th><th>CPU</th><th>COMMAND</th></tr></thead>
@@ -1055,7 +1129,8 @@
       body.querySelectorAll('[data-k]').forEach(x => { r[x.dataset.k] = x; });
       r.tiles = [...body.querySelectorAll('.gt')].map(t => ({nm: t.querySelector('.nm'), tmp: t.querySelector('.tmp'),
         arc: t.querySelectorAll('.ring circle')[1], pct: t.querySelector('.ring text'), meters: t.querySelector('.meters')}));
-      r.charts = [...body.querySelectorAll('.whist canvas')];
+      r.charts = [...body.querySelectorAll('.whist .chart:not(.nodec) canvas')];
+      r.nodec = body.querySelector('.whist .nodec');
       r.spark = body.querySelector('canvas.spark');
       w.r = r; w.sig = sig; body._h = null;
       body.scrollTop = scroll;
@@ -1082,11 +1157,14 @@
       setHTML(t.meters, `<div class="prow"><span>${apple ? 'GPU MEM (wired)' : 'VRAM'}</span><span>${Math.round(mp)}%</span></div>
           <div class="mv">${fmtGB(g.mem_used)} / ${fmtGB(g.mem_total)}</div>${bar(mp)}
           <div class="prow"><span>POWER</span><span>${g.power_limit ? Math.round(pp) + '%' : ''}</span></div>
-          <div class="mv">${g.power == null ? 'N/A' : Math.round(g.power) + (g.power_limit ? ' / ' + Math.round(g.power_limit) : '') + ' W'}</div>${bar(g.power_limit ? pp : 0, 'g')}`);
+          <div class="mv">${g.power == null ? 'N/A' : Math.round(g.power) + (g.power_limit ? ' / ' + Math.round(g.power_limit) : '') + ' W'}</div>${bar(g.power_limit ? pp : 0, 'g')}` +
+          ((g.enc != null || g.dec != null) ? `<div class="prow"><span>ENCODE / DECODE</span><span>${g.enc == null ? '–' : Math.round(g.enc) + '%'} / ${g.dec == null ? '–' : Math.round(g.dec) + '%'}</span></div>` : ''));
     });
     if (gpus.length) {
       setText(r.memtxt, `${fmtGB(used)} / ${fmtGB(tot)}`); setW(r.membar, pct(used, tot));
       setText(r.powtxt, pw ? Math.round(pw) + (pl ? ' / ' + Math.round(pl) : '') + ' W' : 'N/A'); setW(r.powbar, pl ? pct(pw, pl) : 0);
+      setText(r.entxt, j.energy_wh == null ? 'N/A' : fmtWh(j.energy_wh) + ' since ' + sinceDay(j.energy_since));
+      setText(r.efftxt, fmtEff(tps, pw) || '–');
     }
     setText(r.psum, `PROCESSES (${(j.procs || []).length})`);
     setHTML(r.ptb, (j.procs || []).map(p => `<tr><td>${esc(p.pid)}</td><td>${esc(p.user)}</td><td>${p.dev == null ? '-' : esc(p.dev)}</td><td>${fmtGB(p.gpu_mem != null ? p.gpu_mem : p.host_mem)}</td><td>${p.cpu == null ? '–' : Math.round(p.cpu) + '%'}</td><td title="${esc(p.command)}">${esc(p.command)}</td></tr>`).join(''));
@@ -1096,7 +1174,9 @@
   function drawWin(h){
     const w = W.open[h]; if (!w || !w.r) return;
     const j = (S.data[h] || {}).j; if (!j) return;
-    (j.gpus || []).forEach((g, i) => { if (w.r.charts[i]) drawChart(w.r.charts[i], 'GPU' + g.index, (S.hist[h] || {})[String(g.index)] || [], true); });
+    const lg = S.long[h] || {gpus: {}, node: []};
+    (j.gpus || []).forEach((g, i) => { if (w.r.charts[i]) drawChart(w.r.charts[i], 'GPU' + g.index, (S.hist[h] || {})[String(g.index)] || [], true, lg.gpus[String(g.index)] || []); });
+    if (w.r.nodec) { w.r.nodec.hidden = !LONG(); if (LONG()) drawNode(w.r.nodec.firstChild, lg.node, true); }
     drawSpark(w.r.spark, (W.spark || {})[h] || []);
   }
   function drawSpark(cv, pts){
@@ -1120,7 +1200,8 @@
     document.getElementById('compact').checked = compact;
     WINDOW = store.get('window', 60);
     document.getElementById('win').value = String(WINDOW);
-    document.getElementById('win').onchange = ev => { WINDOW = +ev.target.value; store.set('window', WINDOW); for (const h of S.hosts) { render(h); drawWin(h); } };
+    document.getElementById('win').onchange = ev => { WINDOW = +ev.target.value; store.set('window', WINDOW); for (const h of S.hosts) { render(h); drawWin(h); } refreshLong(); };
+    setInterval(refreshLong, 60000);
     document.body.classList.toggle('compact', compact);
 
     await loadHosts();
@@ -1167,11 +1248,12 @@
       location.href = '/login';
     };
     document.getElementById('copyKey').onclick = () => copy(S.pubkey);
-    // a served page re-reads the shared host list now and then, so other browsers' edits show up
-    if (S.served) setInterval(async () => {
+    // re-read the shared machine list now and then, so other browsers' edits show up
+    setInterval(async () => {
       try {
         const j = await (await api('/config', {cache:'no-store'})).json();
         if (Array.isArray(j.hosts) && j.hosts.join() !== S.hosts.join()) { S.hosts = j.hosts; build(); }
+        showMqtt(j.mqtt);
       } catch(e) {}
     }, 15000);
   })();
