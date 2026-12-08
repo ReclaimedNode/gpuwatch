@@ -1,0 +1,606 @@
+"""Unit tests for gpuwatch. Standard library only:  python3 -m unittest discover -s tests -v"""
+import argparse
+import http.client
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import gpuwatch as gw  # noqa: E402
+
+
+class Redaction(unittest.TestCase):
+    def test_secrets_are_hidden(self):
+        cases = {
+            "vllm serve --api-key sk-zzz --port 8000": "sk-zzz",
+            "llama-server --api-key=sk-zzz": "sk-zzz",
+            "env OPENAI_API_KEY=sk-abc123 python serve.py": "sk-abc123",
+            "WANDB_API_KEY=abc123 python t.py": "abc123",
+            "AWS_SECRET_ACCESS_KEY=abc123 ./run": "abc123",
+            "MY_SECRET_KEY=abc123 ./run": "abc123",
+            "STRIPE_KEY=abc123 ./run": "abc123",
+            "HF_TOKEN=hf_abc python x.py": "hf_abc",
+            "huggingface-cli login --token hf_abc": "hf_abc",
+            "tool --hf-token hf_abc": "hf_abc",
+            "curl -H 'Authorization: Bearer abc.def' http://x": "abc.def",
+            "mysql --password hunter2 -u root": "hunter2",
+            "app --db-password='two words'": "two words",
+            "ffmpeg -i rtsp://admin:hunter2@10.0.0.5:554/live": "hunter2",
+            "python app.py --db postgres://u:hunter2@h/db": "hunter2",
+        }
+        for cmd, secret in cases.items():
+            out = gw.redact(cmd)
+            self.assertNotIn(secret, out, cmd)
+            self.assertIn("***", out, cmd)
+
+    def test_ordinary_flags_are_left_alone(self):
+        for cmd in ("vllm serve --max-tokens 4096 --port 8000",
+                    "llama-server --api-key-file /run/key -m model.gguf",
+                    "python -m x --tokenizer-mode auto --max-new-tokens=512",
+                    "TOKENIZERS_PARALLELISM=false python t.py",
+                    "/usr/bin/python3 -m vllm.entrypoints.openai.api_server --model org/name"):
+            self.assertEqual(gw.redact(cmd), cmd)
+
+    def test_empty(self):
+        self.assertEqual(gw.redact(""), "")
+        self.assertIsNone(gw.redact(None))
+
+
+class NvidiaParsing(unittest.TestCase):
+    def test_gpu_row(self):
+        r = gw.parse_gpu_row("0, NVIDIA CMP 170HX, GPU-1, 37, 1024, 8192, 55, 120.5, 250.0, [N/A], 1140, 1728, 2, 16")
+        self.assertEqual((r["index"], r["name"], r["uuid"], r["util"]), (0, "NVIDIA CMP 170HX", "GPU-1", 37.0))
+        self.assertEqual(r["mem_used"], 1024 * gw.MiB)
+        self.assertIsNone(r["fan"])
+        self.assertEqual(r["bus"], "PCIe GEN 2@16x")
+
+    def test_gpu_row_rejects_junk(self):
+        for line in ("", "garbage", "x, a, b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11", "0, too, short"):
+            self.assertIsNone(gw.parse_gpu_row(line))
+
+    def test_dmon_new_columns(self):
+        p = gw.DmonParser()
+        self.assertIsNone(p.feed("# gpu     sm    mem    enc    dec    jpg    ofa  rxpci  txpci"))
+        self.assertIsNone(p.feed("# Idx      %      %      %      %      %      %   MB/s   MB/s"))
+        self.assertEqual(p.feed("    0      5      1     12     31      0      0    410     77"),
+                         (0, {"enc": 12.0, "dec": 31.0, "pcie_rx": 410.0, "pcie_tx": 77.0}))
+        self.assertEqual(p.feed("    1      0      0      -      -      -      -      3      1"),
+                         (1, {"enc": None, "dec": None, "pcie_rx": 3.0, "pcie_tx": 1.0}))
+
+    def test_dmon_old_columns(self):
+        p = gw.DmonParser()
+        p.feed("# gpu    sm   mem   enc   dec rxpci txpci")
+        self.assertEqual(p.feed("    0     9     2     4     7   100   200"),
+                         (0, {"enc": 4.0, "dec": 7.0, "pcie_rx": 100.0, "pcie_tx": 200.0}))
+
+    def test_dmon_needs_a_header_and_full_rows(self):
+        p = gw.DmonParser()
+        self.assertIsNone(p.feed("    0     9     2     4     7   100   200"))
+        p.feed("# gpu    sm   mem   enc   dec rxpci txpci")
+        self.assertIsNone(p.feed("    0     9"))
+        self.assertIsNone(p.feed("Failed to initialize NVML"))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the NVIDIA collector is Linux-only")
+class NvidiaCollector(unittest.TestCase):
+    def setUp(self):
+        self.bin = tempfile.mkdtemp()
+        shutil.copy(os.path.join(HERE, "fake-nvidia-smi"), os.path.join(self.bin, "nvidia-smi"))
+        self.env = mock.patch.dict(os.environ, {"PATH": self.bin + os.pathsep + os.environ["PATH"]})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.bin, ignore_errors=True)
+
+    def _collect(self, nv, want):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            snap = nv.collect()
+            if want(snap):
+                return snap
+            time.sleep(0.2)
+        self.fail("collector never produced the expected snapshot: %r" % (snap,))
+
+    def test_loop_mode(self):
+        nv = gw.Nvidia(0.3)
+        try:
+            snap = self._collect(nv, lambda s: len(s["gpus"]) == 2 and s["gpus"][0].get("enc") is not None)
+            g0, g1 = snap["gpus"]
+            self.assertEqual((g0["util"], g0["enc"], g0["dec"], g0["pcie_rx"], g0["pcie_tx"]), (37.0, 12.0, 31.0, 410.0, 77.0))
+            self.assertIsNone(g1["util"])
+            self.assertIsNone(g1["enc"])
+            self.assertEqual(g1["pcie_rx"], 3.0)
+            self.assertNotIn("uuid", g0)
+            self.assertEqual([(p["pid"], p["dev"], p["gpu_mem"]) for p in snap["procs"]], [(1, 1, 4096 * gw.MiB)])
+            self.assertTrue(nv.gstream.ok and nv.dstream.ok)
+        finally:
+            nv.close()
+
+    def test_falls_back_when_looping_is_unsupported(self):
+        with mock.patch.dict(os.environ, {"FAKE_SMI_NOLOOP": "1"}):
+            nv = gw.Nvidia(0.3)
+            try:
+                snap = nv.collect()                 # works straight away, before the fallback is decided
+                self.assertEqual(len(snap["gpus"]), 2)
+                snap = self._collect(nv, lambda s: not nv.dstream.ok and not nv.gstream.ok and s["gpus"] and s["gpus"][0].get("enc") == 12.0)
+                self.assertEqual(snap["gpus"][0]["pcie_rx"], 410.0)
+                self.assertEqual(len(snap["gpus"]), 2)     # still collected, one nvidia-smi run per sample
+            finally:
+                nv.close()
+
+
+class LineStreams(unittest.TestCase):
+    def test_lines_arrive(self):
+        got = []
+        ls = gw.LineStream(["sh", "-c", "while :; do echo tick; sleep 0.1; done"], got.append)
+        try:
+            time.sleep(1)
+            self.assertTrue(got and got[0].strip() == "tick")
+            self.assertTrue(ls.fresh(1))
+        finally:
+            ls.close()
+
+    def test_a_command_that_cannot_run_is_given_up_on(self):
+        dead = threading.Event()
+        ls = gw.LineStream(["/nonexistent/gpuwatch-test"], lambda l: None, on_dead=dead.set)
+        self.assertTrue(dead.wait(5))
+        self.assertFalse(ls.ok)
+
+
+class Prometheus(unittest.TestCase):
+    TEXT = ('vllm:num_requests_running{model="a"} 2\nvllm:num_requests_running{model="b"} 3\n'
+            'vllm:num_requests_running_total 99\n'
+            'x_bucket{le="0.1"} 5\nx_bucket{le="0.5"} 10\nx_bucket{le="+Inf"} 10\n')
+
+    def test_sum_and_avg_match_whole_names_only(self):
+        self.assertEqual(gw.prom_sum(self.TEXT, "vllm:num_requests_running"), 5.0)
+        self.assertEqual(gw.prom_avg(self.TEXT, "vllm:num_requests_running"), 2.5)
+        self.assertIsNone(gw.prom_sum(self.TEXT, "missing"))
+
+    def test_histogram_quantiles(self):
+        b = gw.prom_hist(self.TEXT, "x")
+        self.assertEqual(b, {0.1: 5.0, 0.5: 10.0, float("inf"): 10.0})
+        self.assertAlmostEqual(gw.hist_quantile(b, 0.5), 0.1)
+        self.assertAlmostEqual(gw.hist_quantile(b, 0.95), 0.46)
+        self.assertIsNone(gw.hist_quantile({}, 0.5))
+        self.assertIsNone(gw.hist_quantile({1.0: 0.0}, 0.5))
+
+    def test_output_survives_junk_from_a_machine(self):
+        junk = {"hostname": 'evil"\nname', "ts": "x", "gpus": [{"index": "0", "util": "99", "power": float("nan")}, "nope", None],
+                "procs": [{"pid": [], "gpu_mem": True}, 7], "host": "nope", "services": [{"models": "x", "tps": "fast"}, []],
+                "energy_wh": {}}
+        text = gw.prometheus([("10.0.0.1", junk, None), ("10.0.0.2", None, "offline")]).decode()
+        self.assertIn('gpuwatch_up{target="10.0.0.1",host="evil\\" name"} 1.0', text)
+        self.assertIn('gpuwatch_up{target="10.0.0.2",host="10.0.0.2"} 0.0', text)
+        self.assertNotIn("nan", text.lower())
+        for line in text.splitlines():
+            self.assertTrue(line.startswith("#") or line.startswith("gpuwatch_"), line)
+        gw.summary_all([("10.0.0.1", junk, None)])
+
+    def test_metrics_for_a_real_snapshot(self):
+        snap = gw.Demo("nas").collect()
+        snap.update(hostname="nas", services=gw.demo_services("nas"), ts=time.time(), energy_wh=1500.0)
+        text = gw.prometheus([("10.0.0.10", snap, None)]).decode()
+        for name in ("gpu_encoder_utilization_percent", "gpu_decoder_utilization_percent", "gpu_pcie_rx_megabytes_per_second",
+                     "gpu_clock_graphics_mhz", "gpu_power_limit_watts", "process_gpu_memory_bytes", "service_camera_fps",
+                     "energy_watt_hours_total", "build_info", "sample_age_seconds"):
+            self.assertIn("\ngpuwatch_%s{" % name, text)
+        self.assertIn("# TYPE gpuwatch_energy_watt_hours_total counter", text)
+        one = gw.summary_one("10.0.0.10", snap, None)
+        self.assertEqual((one["status"], one["energy_kwh"], one["gpus"]), ("online", 1.5, 1))
+
+    def test_efficiency(self):
+        snap = gw.Demo("nvidia1").collect()
+        snap.update(hostname="n", services=[{"kind": "vllm", "tps": 30.0}], ts=time.time())
+        snap["gpus"][0]["power"] = 150.0
+        self.assertEqual(gw.summary_one("t", snap, None)["tps_per_watt"], 0.2)
+        self.assertIsNone(gw._efficiency(0, 100))
+        self.assertIsNone(gw._efficiency(10, None))
+
+
+class Targets(unittest.TestCase):
+    def test_valid(self):
+        for t, want in (("192.168.1.50", ("gpuwatch", "192.168.1.50", "22")),
+                        ("llm@box.lan:2222", ("llm", "box.lan", "2222")),
+                        ("ssh://root@10.0.0.1/", ("root", "10.0.0.1", "22")),
+                        ("[fe80::1]:2200", ("gpuwatch", "fe80::1", "2200"))):
+            n = gw.norm_target(t)
+            self.assertTrue(n, t)
+            self.assertEqual(gw.parse_target(n, "gpuwatch"), want)
+
+    def test_option_like_and_odd_input_is_refused(self):
+        for t in ("-oProxyCommand=id", "host -oProxyCommand=id", "a b", "user name@host", "host:99999", "host:0",
+                  "-user@host", "host;id", "$(id)", "`id`", "a" * 200, "", "user@", "[::1", "ho|st"):
+            self.assertEqual(gw.norm_target(t), "", t)
+
+    def test_pinned_services_stay_on_the_machine(self):
+        for ok in ("http://localhost:8000", "http://127.0.0.1:8080/v1", "https://[::1]:9000"):
+            self.assertTrue(gw.LOCAL_URL_RE.match(ok), ok)
+        for bad in ("http://10.0.0.5:8000", "http://localhost.evil.com", "http://localhost@evil.com", "file:///etc/passwd",
+                    "http://127.0.0.1:8000/?x=1", "http://127.0.0.1.evil.com:80"):
+            self.assertFalse(gw.LOCAL_URL_RE.match(bad), bad)
+
+    def test_ssh_errors_are_explained(self):
+        self.assertIn("not authorized", gw.friendly_ssh_error(["user@h: Permission denied (publickey)."], False))
+        self.assertIn("Trust new host key", gw.friendly_ssh_error(["Host key verification failed."], False))
+        self.assertEqual(gw.friendly_ssh_error([], True), "connection closed")
+
+
+class History(unittest.TestCase):
+    def test_minute_averages(self):
+        h = gw.LongHist()
+        base = 1_000_000 * gw.LONG_STEP
+        with mock.patch("time.time", return_value=base + 200):
+            for i, (u, p, t) in enumerate(((10, 100, 40), (30, 200, 50))):
+                h.add(base + i, [{"index": 0, "util": u, "mem_used": 1, "mem_total": 4, "power": p, "temp": t},
+                                 {"index": 1, "util": None, "power": 50}], 20.0 + i)
+            self.assertEqual(h.dump(), {"gpus": {}, "node": []})          # the minute isn't over yet
+            h.add(base + gw.LONG_STEP, [{"index": 0, "util": 90}], None)
+            d = h.dump()
+        end = base + gw.LONG_STEP
+        self.assertEqual(d["gpus"]["0"], [[end, 20.0, 25.0, 150.0, 50]])
+        self.assertEqual(d["gpus"]["1"], [[end, None, None, 50.0, None]])
+        self.assertEqual(d["node"], [[end, 200.0, 20.5]])
+
+    def test_round_trip_trim_and_junk(self):
+        now = time.time()
+        saved = {"gpus": {"0": [[now - 90000, 1, 1, 1, 1], [now - 60, 50.0, 60.0, 70.0, 40.0], "junk", [1, 2]],
+                          "evil": [[now, 1, 1, 1, 1]], "1": "nope"},
+                 "node": [[now - 60, 70.0, None], None, ["x", 1, 2]]}
+        h = gw.LongHist(saved)
+        self.assertEqual(h.dump(), {"gpus": {"0": [[now - 60, 50.0, 60.0, 70.0, 40.0]]}, "node": [[now - 60, 70.0, None]]})
+        j = h.to_json()
+        self.assertEqual(j["step"], gw.LONG_STEP)
+        self.assertAlmostEqual(j["gpus"]["0"][0][0], 60, delta=2)
+        for junk in (None, [], "x", {"gpus": [], "node": {}}):
+            self.assertEqual(gw.LongHist(junk).dump(), {"gpus": {}, "node": []})
+
+    def test_short_history_ignores_junk(self):
+        hist = {}
+        gw.record_hist(hist, [{"index": 0, "util": 5, "mem_used": 1, "mem_total": 2}, {"index": "x"}, {"index": True},
+                              {"index": 999}, {}], 100.0)
+        self.assertEqual(list(hist), [0])
+        self.assertEqual(list(hist[0]), [(100.0, 5.0, 50.0)])
+
+
+class AuthStore(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.env = mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": "correct horse", "GPUWATCH_API_TOKEN": ""})
+        self.env.start()
+        self.sleep = mock.patch("time.sleep")        # failed logins are slowed down; not in tests
+        self.sleep.start()
+
+    def tearDown(self):
+        self.sleep.stop()
+        self.env.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_sessions_survive_a_restart_and_are_stored_hashed(self):
+        a = gw.Auth(self.dir)
+        self.assertIsNone(a.login("wrong"))
+        tok = a.login("correct horse")
+        self.assertTrue(a.valid(tok))
+        with open(os.path.join(self.dir, "sessions.json")) as f:
+            raw = f.read()
+        self.assertNotIn(tok, raw)
+        self.assertEqual(os.stat(os.path.join(self.dir, "sessions.json")).st_mode & 0o777, 0o600)
+        b = gw.Auth(self.dir)
+        self.assertTrue(b.valid(tok))
+        self.assertFalse(b.valid(tok + "x"))
+        self.assertFalse(b.valid(""))
+        b.logout(tok)
+        self.assertFalse(gw.Auth(self.dir).valid(tok))
+
+    def test_expired_sessions_are_dropped(self):
+        a = gw.Auth(self.dir)
+        tok = a.login("correct horse")
+        a.sessions[a._sid(tok)] = time.time() - 1
+        a._save_sessions()
+        self.assertFalse(gw.Auth(self.dir).valid(tok))
+
+    def test_changing_the_password_signs_everyone_out(self):
+        tok = gw.Auth(self.dir).login("correct horse")
+        with mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": "a new passphrase"}):
+            b = gw.Auth(self.dir)
+            self.assertFalse(b.valid(tok))
+            self.assertIsNone(b.login("correct horse"))
+            self.assertTrue(b.login("a new passphrase"))
+
+    def test_old_hashes_are_upgraded(self):
+        old = gw.Auth._hash("correct horse", it=1000)
+        with open(os.path.join(self.dir, "auth.json"), "w") as f:
+            json.dump({"pw": old, "api_token": "tok"}, f)
+        a = gw.Auth(self.dir)                         # password known from the environment: upgraded at start
+        self.assertEqual(a._iters(a.pw), gw.PBKDF2_ITERS)
+        self.assertEqual(a.api_token, "tok")
+        with open(os.path.join(self.dir, "auth.json"), "w") as f:
+            json.dump({"pw": old, "api_token": "tok"}, f)
+        with mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": ""}):
+            b = gw.Auth(self.dir)                     # no password in the environment: upgraded at the next sign-in
+            self.assertEqual(b._iters(b.pw), 1000)
+            self.assertTrue(b.login("correct horse"))
+            self.assertEqual(b._iters(b.pw), gw.PBKDF2_ITERS)
+            self.assertTrue(gw.Auth(self.dir).login("correct horse"))
+
+    def test_api_token(self):
+        a = gw.Auth(self.dir)
+        self.assertTrue(a.token_ok("Bearer " + a.api_token))
+        for bad in ("", "Bearer", "Bearer x", a.api_token, "Basic " + a.api_token):
+            self.assertFalse(a.token_ok(bad))
+
+
+class FakeBroker:
+    """Just enough of an MQTT 3.1.1 broker to record what a client publishes."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.connect, self.published, self.pings = None, [], 0
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _packet(self, c):
+        head = c.recv(1)
+        if not head:
+            return None
+        n, shift = 0, 0
+        while True:
+            b = c.recv(1)[0]
+            n |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                break
+        body = b""
+        while len(body) < n:
+            body += c.recv(n - len(body))
+        return head[0], body
+
+    def _serve(self):
+        c, _ = self.srv.accept()
+        try:
+            while True:
+                pkt = self._packet(c)
+                if not pkt:
+                    return
+                kind, body = pkt
+                if kind == 0x10:
+                    self.connect = body
+                    c.sendall(b"\x20\x02\x00\x00")
+                elif kind & 0xF0 == 0x30:
+                    tl = struct.unpack("!H", body[:2])[0]
+                    self.published.append((body[2:2 + tl].decode(), body[2 + tl:], bool(kind & 1)))
+                elif kind == 0xC0:
+                    self.pings += 1
+                    c.sendall(b"\xd0\x00")
+        except (OSError, IndexError):
+            pass
+
+    def topics(self):
+        return {t: (p, r) for t, p, r in list(self.published)}
+
+
+class MqttPublisher(unittest.TestCase):
+    def test_packets(self):
+        self.assertEqual(gw._mqtt_len(0), b"\x00")
+        self.assertEqual(gw._mqtt_len(127), b"\x7f")
+        self.assertEqual(gw._mqtt_len(128), b"\x80\x01")
+        self.assertEqual(gw._mqtt_len(16384), b"\x80\x80\x01")
+        self.assertEqual(gw.mqtt_publish_packet("a/b", "hi", retain=True), b"\x31\x07\x00\x03a/bhi")
+        pkt = gw.mqtt_connect_packet("cid", "user", "pw", "w/t", "offline", keepalive=60)
+        self.assertEqual(pkt[:2], bytes([0x10, len(pkt) - 2]))
+        self.assertEqual(pkt[2:9], b"\x00\x04MQTT\x04")
+        self.assertEqual(pkt[9], 0x02 | 0x04 | 0x20 | 0x80 | 0x40)
+        self.assertEqual(pkt[10:12], b"\x00\x3c")
+        self.assertEqual(pkt[12:], b"\x00\x03cid\x00\x03w/t\x00\x07offline\x00\x04user\x00\x02pw")
+        self.assertEqual(gw.mqtt_connect_packet("cid")[9], 0x02)
+
+    def test_publishes_state_and_home_assistant_discovery(self):
+        broker = FakeBroker()
+        snap = gw.Demo("nvidia1").collect()
+        snap.update(hostname="vllm-node", services=gw.demo_services("nvidia1"), ts=time.time(), energy_wh=2500.0)
+
+        class Hub:
+            machines = [("llm@192.168.10.204:2222", snap, None), ("192.168.10.9", None, "offline")]
+
+            def snapshots(self):
+                return list(self.machines)
+
+        hub = Hub()
+        env = {"GPUWATCH_MQTT_HOST": "127.0.0.1", "GPUWATCH_MQTT_PORT": str(broker.port), "GPUWATCH_MQTT_USER": "ha",
+               "GPUWATCH_MQTT_PASSWORD": "secret", "GPUWATCH_MQTT_INTERVAL": "2", "GPUWATCH_MQTT_PREFIX": "",
+               "GPUWATCH_MQTT_DISCOVERY": "homeassistant", "GPUWATCH_MQTT_TLS": ""}
+        with mock.patch.dict(os.environ, env):
+            m = gw.Mqtt.from_env(hub)
+        deadline = time.time() + 5
+        while time.time() < deadline and "gpuwatch/fleet" not in broker.topics():
+            time.sleep(0.05)
+        t = broker.topics()
+        self.assertIn(b"\x00\x02ha\x00\x06secret", broker.connect)
+        self.assertIn(b"gpuwatch/status\x00\x07offline", broker.connect)        # last will
+        self.assertEqual(t["gpuwatch/status"], (b"online", True))
+        mid = "llm_192_168_10_204_2222"
+        self.assertEqual(t["gpuwatch/%s/availability" % mid], (b"online", True))
+        self.assertEqual(t["gpuwatch/192_168_10_9/availability"], (b"offline", True))
+        state = json.loads(t["gpuwatch/%s/state" % mid][0])
+        self.assertEqual((state["name"], state["status"], state["energy_kwh"]), ("vllm-node", "online", 2.5))
+        self.assertFalse(t["gpuwatch/%s/state" % mid][1])
+        for key, *_ in gw.HA_SENSORS:
+            self.assertIn(key, state)                                            # every sensor has a value to read
+        cfg, retained = t["homeassistant/sensor/gpuwatch_%s/power_w/config" % mid]
+        cfg = json.loads(cfg)
+        self.assertTrue(retained)
+        self.assertEqual(cfg["unique_id"], "gpuwatch_%s_power_w" % mid)
+        self.assertEqual(cfg["state_topic"], "gpuwatch/%s/state" % mid)
+        self.assertEqual((cfg["device_class"], cfg["unit_of_measurement"]), ("power", "W"))
+        self.assertEqual(cfg["device"]["name"], "vllm-node")
+        self.assertEqual(json.loads(t["homeassistant/sensor/gpuwatch_%s/energy_kwh/config" % mid][0])["state_class"], "total_increasing")
+        self.assertIn("homeassistant/binary_sensor/gpuwatch_%s/online/config" % mid, t)
+        self.assertNotIn("homeassistant/sensor/gpuwatch_192_168_10_9/power_w/config", t)   # never reported: nothing to announce
+        self.assertEqual(json.loads(t["gpuwatch/fleet"][0])["machines"], 2)
+        self.assertTrue(m.status()["connected"])
+        # a removed machine has its entities taken away again
+        hub.machines = hub.machines[1:]
+        deadline = time.time() + 6
+        while time.time() < deadline and broker.topics()["homeassistant/sensor/gpuwatch_%s/power_w/config" % mid][0] != b"":
+            time.sleep(0.05)
+        self.assertEqual(broker.topics()["homeassistant/sensor/gpuwatch_%s/power_w/config" % mid], (b"", True))
+        self.assertGreaterEqual(broker.pings, 1)
+
+    def test_off_unless_configured(self):
+        with mock.patch.dict(os.environ, {"GPUWATCH_MQTT_HOST": ""}):
+            self.assertIsNone(gw.Mqtt.from_env(object()))
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "the hub needs ssh-keygen")
+class HubHttp(unittest.TestCase):
+    """The real hub over HTTP, with the simulated fleet."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.env = mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": "ci passphrase", "GPUWATCH_DEMO_FLEET": "1",
+                                               "GPUWATCH_API_TOKEN": "apitoken", "GPUWATCH_MQTT_HOST": "", "GPUWATCH_HOSTS": ""})
+        cls.env.start()
+        args = argparse.Namespace(interval=0.2, state_dir=cls.dir, ssh_user="", name="", hosts="")
+        cls.hub = gw.Handler.hub = gw.Hub(args)
+        cls.srv = gw.ThreadingHTTPServer(("127.0.0.1", 0), gw.Handler)
+        cls.srv.daemon_threads = True
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.cookie = cls.login("ci passphrase")
+        deadline = time.time() + 5
+        while time.time() < deadline and any(s is None for _, s, _ in cls.hub.snapshots()):
+            time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.env.stop()
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    @classmethod
+    def req(cls, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=10)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, dict(r.getheaders()), data
+
+    @classmethod
+    def login(cls, pw):
+        st, h, _ = cls.req("POST", "/login", "password=" + pw.replace(" ", "+"),
+                           {"Content-Type": "application/x-www-form-urlencoded"})
+        return (h.get("Set-Cookie") or "").split(";")[0] if st == 303 and h.get("Location") == "/" else None
+
+    def get(self, path, **headers):
+        st, _, data = self.req("GET", path, headers=dict({"Cookie": self.cookie}, **headers))
+        return st, (json.loads(data) if data[:1] in (b"{", b"[") else data)
+
+    def post(self, path, obj, **headers):
+        h = {"Cookie": self.cookie, "X-Gpuwatch": "1", "Content-Type": "application/json"}
+        h.update(headers)
+        st, _, data = self.req("POST", path, json.dumps(obj), {k: v for k, v in h.items() if v is not None})
+        return st, json.loads(data or b"{}")
+
+    def test_everything_needs_a_sign_in(self):
+        for path in ("/config", "/metrics", "/api/summary", "/proxy/10.0.0.30/stats", "/proxy/10.0.0.30/long"):
+            self.assertEqual(self.req("GET", path)[0], 401, path)
+        self.assertEqual(self.req("GET", "/")[0], 303)
+        self.assertEqual(self.req("GET", "/healthz")[0], 200)
+        self.assertIsNone(self.login("wrong"))
+
+    def test_the_agent_endpoints_are_gone(self):
+        for path in ("/stats", "/history"):
+            self.assertEqual(self.get(path)[0], 404)
+
+    def test_security_headers(self):
+        st, h, _ = self.req("GET", "/login")
+        self.assertIn("script-src 'sha256-", h["Content-Security-Policy"])
+        self.assertEqual(h["X-Frame-Options"], "DENY")
+        self.assertNotIn("Access-Control-Allow-Origin", h)
+        st, h, body = self.req("GET", "/", headers={"Cookie": self.cookie})
+        self.assertEqual(st, 200)
+        self.assertNotIn("'unsafe-inline'; style", h["Content-Security-Policy"].split("script-src")[1].split(";")[0])
+
+    def test_api_token_is_read_only(self):
+        tok = {"Authorization": "Bearer apitoken"}
+        self.assertEqual(self.req("GET", "/metrics", headers=tok)[0], 200)
+        self.assertEqual(self.req("GET", "/api/summary/gpu-rig", headers=tok)[0], 200)
+        self.assertEqual(self.req("GET", "/config", headers=tok)[0], 401)
+        self.assertEqual(self.req("POST", "/config", "{}", dict(tok, **{"X-Gpuwatch": "1"}))[0], 403)
+
+    def test_changes_need_the_header_and_the_same_origin(self):
+        hosts = self.get("/config")[1]["hosts"]
+        self.assertEqual(self.post("/config", {"hosts": hosts}, **{"X-Gpuwatch": None})[0], 403)
+        self.assertEqual(self.post("/config", {"hosts": hosts}, Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.post("/hostkey", {"target": hosts[0]}, Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.post("/config", {"hosts": "nope"})[0], 400)
+        st, cfg = self.post("/config", {"hosts": hosts}, Origin="http://127.0.0.1:%d" % self.port)
+        self.assertEqual((st, cfg["hosts"]), (200, hosts))
+
+    def test_machine_data(self):
+        st, snap = self.get("/proxy/10.0.0.10/stats")
+        self.assertEqual(st, 200)
+        self.assertEqual(snap["hostname"], "nas")
+        self.assertIn("enc", snap["gpus"][0])
+        self.assertIn("energy_wh", snap)
+        st, hist = self.get("/proxy/10.0.0.10/history")
+        self.assertTrue(hist["gpus"]["0"])
+        st, long = self.get("/proxy/10.0.0.10/long")
+        self.assertEqual((st, long["step"]), (200, 60))
+        self.assertEqual(self.get("/proxy/10.9.9.9/stats")[0], 403)
+        self.assertEqual(self.get("/proxy/10.0.0.10/secrets")[0], 404)
+        st, one = self.get("/api/summary/nas")
+        self.assertEqual((st, one["status"]), (200, "online"))
+        self.assertEqual(self.get("/api/summary")[1]["machines"], 6)
+        self.assertIn(b"gpuwatch_gpu_encoder_utilization_percent", self.get("/metrics")[1])
+
+    def test_host_key_can_be_forgotten(self):
+        kh = self.hub.known_hosts
+        with open(kh, "w") as f:
+            f.write("10.0.0.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUWATCHTESTKEYxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+                    "10.0.0.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUWATCHTESTKEYyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n")
+        self.assertEqual(self.post("/hostkey", {"target": "10.9.9.9"})[0], 404)
+        self.assertEqual(self.post("/hostkey", {"target": "-oProxyCommand=id"})[0], 404)
+        self.assertEqual(self.post("/hostkey", {"target": "10.0.0.10"})[0], 200)
+        with open(kh) as f:
+            left = f.read()
+        self.assertNotIn("10.0.0.10 ", left)
+        self.assertIn("10.0.0.30 ", left)
+
+    def test_a_stalled_machine_is_reported(self):
+        r = self.hub.remotes["10.0.0.32"]
+        with mock.patch.object(self.hub, "stale_after", -1):
+            self.assertTrue(r.stalled())
+            st, body = self.get("/proxy/10.0.0.32/stats")
+            self.assertEqual(st, 502)
+            self.assertIn("stalled", body["error"])
+            self.assertIn('gpuwatch_up{target="10.0.0.32",host="10.0.0.32"} 0.0', gw.prometheus(self.hub.snapshots()).decode())
+        self.assertEqual(self.get("/proxy/10.0.0.32/stats")[0], 200)
+
+    def test_history_is_written_and_read_back(self):
+        self.hub.save_state()
+        with open(self.hub.history_path) as f:
+            saved = json.load(f)["machines"]
+        self.assertEqual(sorted(saved), sorted(self.hub.hosts))
+        self.assertGreater(saved["10.0.0.30"]["energy_wh"], 0)
+        self.assertEqual(os.stat(self.hub.history_path).st_mode & 0o777, 0o600)
+        # what a restarted hub loads is what was saved
+        self.assertEqual(gw.LongHist(saved["10.0.0.30"]["long"]).dump(), saved["10.0.0.30"]["long"])
+
+
+if __name__ == "__main__":
+    unittest.main()

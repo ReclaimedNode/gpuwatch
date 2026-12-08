@@ -24,8 +24,10 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 ## Features
 
 - **Detail windows:** ⧉ opens a machine in a floating window that you can move, resize and stack. It shows per-GPU tiles with utilization rings and VRAM/power bars, headline tok/s with a sparkline, and a serving panel (prefill/decode tok/s, TTFT p50/p95, running/waiting, KV cache %), plus graphs and processes. Esc closes the top one.
-- **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature, host CPU/RAM and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, 1/5/15-minute graphs and a process table.
-- **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, and per-process VRAM.
+- **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature, host CPU/RAM and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, graphs and a process table.
+- **Graphs from 1 minute to 24 hours:** the last 15 minutes sample by sample; 1, 6 and 24 hours from one-minute averages (utilization, memory, temperature, GPU power and tok/s) that the hub keeps on disk, so they survive a restart or update.
+- **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
+- **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
 - **Apple Silicon** via `ioreg`/`top` (plus `powermetrics` when allowed): GPU utilization, GPU-allocated memory against the wired limit (`iogpu.wired_limit_mb`), clock, power and thermal state.
 - **Service detection:** finds model and media servers by their APIs.
 
@@ -42,6 +44,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
   Servers that need an API key can be pinned with their key, and unclaimed GPU `ffmpeg` streams get their own chip.
 - **Fleet totals:** machines online, GPUs, total GPU memory, power, requests and tok/s.
 - **Drag to reorder** machines, collapse or expand cards, and a compact mode.
+- **Home Assistant** over MQTT, with discovery: every machine shows up as a device with its sensors, ready for automations and alerts.
 - **Prometheus** `/metrics` and a flat JSON `/api/summary` for Homepage-style widgets.
 - **Locked down:** login, CSRF protection, hash-pinned CSP, restricted SSH keys, non-root read-only container, and secrets redacted on the machine. See [SECURITY.md](SECURITY.md).
 
@@ -93,6 +96,13 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get six simu
 | `GPUWATCH_API_TOKEN` | generated | read-only token for `/metrics` and `/api/summary` |
 | `GPUWATCH_DEMO_FLEET` | off | `1` = simulated machines |
 | `GPUWATCH_PORT` | `9180` | listen port inside the container |
+| `GPUWATCH_MQTT_HOST` | off | MQTT broker to publish to (see [Home Assistant](#home-assistant-mqtt)) |
+| `GPUWATCH_MQTT_PORT` | `1883` (`8883` with TLS) | broker port |
+| `GPUWATCH_MQTT_USER`, `GPUWATCH_MQTT_PASSWORD` | none | broker login |
+| `GPUWATCH_MQTT_TLS` | off | `1` = connect with TLS (the broker's certificate must be trusted by the container) |
+| `GPUWATCH_MQTT_PREFIX` | `gpuwatch` | topic prefix |
+| `GPUWATCH_MQTT_DISCOVERY` | `homeassistant` | Home Assistant discovery prefix; `off` to publish states only |
+| `GPUWATCH_MQTT_INTERVAL` | `10` | seconds between state updates |
 
 Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in its environment; not the hub container):
 
@@ -101,7 +111,31 @@ Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in
 | `GPUWATCH_RESCAN_HOURS` | `6` | full scan of listening ports for model servers; between scans only known services are checked (TCP connect) |
 | `GPUWATCH_SKIP_PORTS` | none | extra comma-separated ports never probed (arr stack, FlareSolverr and similar are skipped by default) |
 
-The `data/` volume holds the hub's SSH key, known hosts, machine list, pins and the password hash. Keep it private and back it up.
+The `data/` volume holds the hub's SSH key, known hosts, machine list, pins, the password hash, sign-in sessions (hashed) and the 24-hour history with the energy counters. Keep it private and back it up.
+
+## Home Assistant (MQTT)
+
+Point the hub at the broker Home Assistant uses and every machine appears under **Settings → Devices & services → MQTT** on its own, with nothing to configure in Home Assistant:
+
+```yaml
+    environment:
+      GPUWATCH_MQTT_HOST: 192.168.1.20
+      GPUWATCH_MQTT_USER: gpuwatch
+      GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD}
+```
+
+Each machine becomes a device with these entities: GPU utilization (average and busiest GPU), GPU memory (percent, used, free), GPU power, GPU energy (kWh, usable in the Energy dashboard), GPU temperature, tokens per second, efficiency (tok/s per watt), requests running and queued, CPU, RAM, the loaded model, and a **Reporting** connectivity sensor that turns off when the machine stops answering. That last one is the one to alert on.
+
+Topics, if you want them elsewhere:
+
+| Topic | Payload |
+|---|---|
+| `gpuwatch/status` | `online` / `offline` (the hub itself, as a last will) |
+| `gpuwatch/fleet` | fleet totals, same JSON as `/api/summary` |
+| `gpuwatch/<machine>/availability` | `online` / `offline` |
+| `gpuwatch/<machine>/state` | one machine, same JSON as `/api/summary/<machine>` |
+
+`<machine>` is the address you added it under with everything but letters and digits turned into `_` (`192.168.1.50` becomes `192_168_1_50`). **Manage machines** shows whether the hub is connected to the broker.
 
 ## Prometheus and Homepage
 
@@ -115,7 +149,17 @@ Both endpoints take the API token from **Manage machines** as `Authorization: Be
   static_configs: [{ targets: ["gpuwatch-host:9180"] }]
 ```
 
-Metrics: `gpuwatch_up`, `gpuwatch_gpu_utilization_percent`, `gpuwatch_gpu_memory_used_bytes`/`_total_bytes`, `gpuwatch_gpu_power_watts`, `gpuwatch_gpu_temperature_celsius`, `gpuwatch_host_*`, `gpuwatch_service_requests_running|queued`, `gpuwatch_service_tokens_per_second`, `gpuwatch_service_prefill_tokens_per_second`, `gpuwatch_service_kv_cache_usage_ratio`, `gpuwatch_service_ttft_p50_seconds|p95_seconds`.
+Metrics (all prefixed `gpuwatch_`):
+
+| | |
+|---|---|
+| Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
+| GPU | `gpu_utilization_percent`, `gpu_memory_used_bytes`/`_total_bytes`, `gpu_power_watts`, `gpu_power_limit_watts`, `gpu_temperature_celsius`, `gpu_fan_speed_percent`, `gpu_clock_graphics_mhz`, `gpu_clock_memory_mhz`, `gpu_encoder_utilization_percent`, `gpu_decoder_utilization_percent`, `gpu_pcie_rx_megabytes_per_second`/`_tx_` |
+| Process | `process_gpu_memory_bytes` (labels: `pid`, `user`, `command`, `gpu`) |
+| Service | `service_requests_running`/`_queued`, `service_tokens_per_second`, `service_prefill_tokens_per_second`, `service_kv_cache_usage_ratio`, `service_ttft_p50_seconds`/`_p95_seconds`, `service_models_loaded`, `service_cameras`, `service_camera_fps` |
+| Hub | `build_info` |
+
+Energy and efficiency count GPU power only (what `nvidia-smi` or `powermetrics` reports), not the whole machine at the wall.
 
 ```yaml
 # Homepage services.yaml
@@ -133,24 +177,39 @@ Metrics: `gpuwatch_up`, `gpuwatch_gpu_utilization_percent`, `gpuwatch_gpu_memory
             - { field: tps, label: tok/s }
 ```
 
+Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `ram_percent`, `running`, `queued`, `model`.
+
 `/api/summary` gives fleet totals; `/api/summary/<ip-or-hostname>` gives one machine.
 
 ## How it works
 
-For each machine, the hub keeps one SSH session open and pipes `gpuwatch.py` into the remote `python3` (`--stream` mode). The collector prints one JSON line per second and exits as soon as the session closes. Nothing is installed or written on the machine. Dropped sessions reconnect with backoff.
+For each machine, the hub keeps one SSH session open and pipes `gpuwatch.py` into the remote `python3` (`--stream` mode). The collector prints one JSON line per second and exits as soon as the session closes. Nothing is installed or written on the machine. Dropped sessions reconnect with backoff, and a session that stays up but stops sending (a hung `nvidia-smi`, a frozen machine) is marked stalled after 15 seconds and reconnected.
+
+On NVIDIA machines the collector keeps two `nvidia-smi` processes running in loop mode for GPU stats and `dmon` instead of starting new ones every second; only the short process-list query still runs per sample. If a driver's `nvidia-smi` can't do that, it falls back to one run per sample by itself.
 
 The page reads everything through the hub (`/proxy/<machine>/stats`), so it works behind an HTTPS reverse proxy.
 
-**Agent mode:** if you'd rather not use SSH, `sudo ./install.sh` runs `gpuwatch.py` as a service on a machine (systemd on Linux, LaunchDaemon on macOS) on port 9180. It's legacy and LAN-only.
+The standalone agent of 1.x (`install.sh`, an unauthenticated HTTP service on each machine) was removed in 2.0. If you still run it somewhere, uninstall it with the 1.x `install.sh --uninstall` and add the machine to the hub instead.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v      # standard library only; uses a fake nvidia-smi
+GPUWATCH_DEMO_FLEET=1 GPUWATCH_PASSWORD=dev python3 gpuwatch.py --hub --state-dir ./data
+```
+
+Releases: bump `VERSION` in `gpuwatch.py`, add the section to [CHANGELOG.md](CHANGELOG.md), and push a `vX.Y.Z` tag. CI checks that the tag matches, publishes the versioned images and creates the GitHub release.
 
 ## Troubleshooting
 
 - **"SSH key not authorized":** the key line isn't in that user's `~/.ssh/authorized_keys`, or the `from=` address doesn't match where the hub connects from.
+- **"host key changed":** the machine answers with a different SSH host key than the one the hub pinned the first time. After a reinstall or a hardware swap that is expected: click **Trust new host key** on its card. If nothing changed on that machine, find out what is answering at that address first.
+- **"stalled":** the SSH session is up but no data arrives. The hub reconnects by itself; if it keeps happening, run `nvidia-smi` on that machine and see whether it hangs.
 - **NVIDIA box shows no GPUs:** run `nvidia-smi` as the SSH user.
 - **Mac shows N/A for GPU% / memory:** `ioreg -r -d 1 -w 0 -c IOAccelerator | grep PerformanceStatistics` should print values.
 - **A service shows "API key needed":** pin it under **Manage machines → Pinned services** with `http://localhost:<port>` and its key.
 - **Behind a sign-in proxy (authentik, Authelia, ...):** when the proxy's session expires, the open page reloads itself so the proxy can sign you in again (at most once a minute).
-- **Updating:** `docker compose pull && docker compose up -d`.
+- **Updating:** `docker compose pull && docker compose up -d`. Sign-ins, the 24-hour history and the energy counters carry over.
 
 ## License
 

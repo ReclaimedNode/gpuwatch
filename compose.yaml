@@ -13,8 +13,11 @@ services:
       GPUWATCH_PASSWORD: ${GPUWATCH_PASSWORD:-}          # login passphrase (empty: one is generated and printed in the log)
       GPUWATCH_API_TOKEN: ${GPUWATCH_API_TOKEN:-}        # optional; otherwise generated (shown under Manage machines)
       GPUWATCH_DEMO_FLEET: ${GPUWATCH_DEMO_FLEET:-}      # set to 1 to try it with fake machines
+      GPUWATCH_MQTT_HOST: ${GPUWATCH_MQTT_HOST:-}        # optional: MQTT broker for Home Assistant (README: Home Assistant)
+      GPUWATCH_MQTT_USER: ${GPUWATCH_MQTT_USER:-}
+      GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD:-}
     volumes:
-      - ./data:/data        # SSH key, known_hosts, host list, password hash - keep it private and backed up
+      - ./data:/data        # SSH key, known_hosts, host list, password hash, sessions, 24 h history - keep it private and backed up
     read_only: true
     tmpfs:
       - /tmp

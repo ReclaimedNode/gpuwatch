@@ -1,0 +1,40 @@
+# Changelog
+
+## 2.0.0
+
+### Removed
+- **The standalone agent mode and `install.sh`.** It served stats over HTTP with no login and open CORS headers, and the SSH hub replaced it in 1.1. `gpuwatch.py` now runs only as the hub (`--hub`) or, over SSH, as its collector. If the old service is still installed on a machine, remove it with the 1.x `install.sh --uninstall`.
+- The hub's own `/stats` and `/history` endpoints, which only existed for agent mode.
+
+### Fixed
+- **Secrets in prefixed environment variables were not redacted.** `OPENAI_API_KEY=…`, `WANDB_API_KEY=…`, `AWS_SECRET_ACCESS_KEY=…` and similar showed up in the process table in full. Names ending in a secret-looking word are now redacted whatever their prefix, as is any `*_KEY=` assignment.
+- A collector that stopped sending while its SSH session stayed up kept showing its last values as live, and `gpuwatch_up` stayed 1. It is now reported as stalled after 15 seconds and reconnected.
+- A slow or silent HTTP client could hold a server thread indefinitely. Requests now time out after 20 seconds.
+- Values of the wrong type from a machine could raise in `/metrics` and `/api/summary`.
+
+### Added
+- **Sign-ins survive a restart.** Sessions are kept in `data/sessions.json` (hashed), so an image update no longer signs everyone out. Changing `GPUWATCH_PASSWORD` still does.
+- **24-hour history.** One-minute averages of utilization, memory, temperature, GPU power and tok/s are kept in `data/history.json`. The graph selector gains 1 hour, 6 hours and 24 hours.
+- **Energy and efficiency.** A GPU energy counter per machine (kWh) and tok/s per watt, on the dashboard, in `/api/summary` (`energy_kwh`, `tps_per_watt`) and in `/metrics`.
+- **Home Assistant over MQTT** with discovery (`GPUWATCH_MQTT_HOST` and friends): a device per machine with 15 sensors and a connectivity sensor.
+- **Video encoder and decoder load** on NVIDIA GPUs.
+- **Trust new host key** on a machine's card when its SSH host key changed, instead of editing `known_hosts` by hand.
+- More Prometheus metrics: fan, clocks, power limit, PCIe throughput, encoder/decoder, per-process GPU memory, Frigate cameras and fps, loaded models, energy, efficiency, sample age and `gpuwatch_build_info`.
+- `/api/summary` also reports `cpu_percent` and `ram_percent`.
+- Unit tests (`tests/`), run in CI, with a fake `nvidia-smi`.
+- CI: image vulnerability scan, Dependabot for Actions and the base image, a tag-matches-version check, and a GitHub release for every `v*` tag.
+
+### Changed
+- **Lighter NVIDIA collection.** GPU stats and `dmon` each come from one `nvidia-smi` process that runs in loop mode for the life of the session, instead of new processes every second. Only the short process-list query still runs per sample. Machines whose `nvidia-smi` can't loop fall back to the old behaviour automatically.
+- Password hashing uses 600,000 PBKDF2 iterations (was 310,000). Existing hashes are upgraded at startup or at the next sign-in.
+- `nvidia-smi dmon` columns are read from its header, so drivers that add columns (`jpg`, `ofa`) no longer shift PCIe readings.
+
+## 1.1.1
+
+- Scan for model servers once, then only check known services.
+- Reload the dashboard when a sign-in proxy's session expires.
+- Detail windows: resize from any edge, refresh only what changed.
+
+## 1.1.0
+
+- First public release: agentless hub over SSH, floating detail windows, serving metrics (prefill, TTFT, KV cache), Prometheus and Homepage endpoints.

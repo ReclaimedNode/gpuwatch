@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stand-in for nvidia-smi in the tests: two GPUs, loop mode and dmon.
+# FAKE_SMI_NOLOOP=1 makes every looping form fail, like a build without loop support.
+rows() {
+  echo "0, NVIDIA Test 3090, GPU-aaaa, 37, 1024, 24576, 55, 120.50, 350.00, 40, 1500, 9500, 4, 16"
+  echo "1, NVIDIA Test 3090, GPU-bbbb, [N/A], 2048, 24576, 61, 200.00, 350.00, [N/A], 1500, 9500, 3, 8"
+}
+dmon() {
+  echo "# gpu     sm    mem    enc    dec    jpg    ofa  rxpci  txpci"
+  echo "# Idx      %      %      %      %      %      %   MB/s   MB/s"
+  echo "    0      5      1     12     31      0      0    410     77"
+  echo "    1      0      0      -      -      -      -      3      1"
+}
+case "$*" in
+  *--query-compute-apps*) echo "1, GPU-bbbb, 4096" ;;
+  *--query-gpu*-lms*)
+    [ -n "$FAKE_SMI_NOLOOP" ] && exit 1
+    while :; do rows || exit 0; sleep 0.3; done ;;
+  *--query-gpu*) rows ;;
+  dmon*-c*) dmon ;;
+  dmon*)
+    [ -n "$FAKE_SMI_NOLOOP" ] && exit 1
+    while :; do dmon || exit 0; sleep 0.3; done ;;
+  *) exit 1 ;;
+esac

@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-gpuwatch agent - nvtop-style live GPU stats over HTTP, for NVIDIA and Apple Silicon.
+gpuwatch - nvtop-style live GPU stats for NVIDIA and Apple Silicon machines, collected over SSH.
 
-  NVIDIA (Linux):        nvidia-smi
-  Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
-                         top (processes, CPU, RAM), powermetrics (clock/power, root only)
+This one file is both halves:
 
-Endpoints
-  /                      dashboard (dashboard.html next to this file)
-  /stats                 current snapshot (JSON)
-  /history               recent samples per GPU (JSON, ages in seconds)
-  /config        GET     saved host list the dashboard shows
-                 POST    {"hosts": [...]} to save it
-  /proxy/<host:port>/stats|history
-                         fetch another agent server-side (only hosts in the saved list),
-                         so the dashboard works behind HTTPS / a reverse proxy
+  hub        (--hub)     the web server. Keeps one SSH session per machine, pipes this file into the
+                         remote python3 and reads one JSON snapshot per line back.
+  collector  (--stream)  what runs on each machine, in memory, for as long as the SSH session lasts.
+      NVIDIA (Linux):        nvidia-smi
+      Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
+                             top (processes, CPU, RAM), powermetrics (clock/power, root only)
+
+Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API token)
+  /                              dashboard (dashboard.html next to this file)
+  /config                GET     machine list, pins, hub key
+                         POST    {"hosts": [...], "pins": {...}} to save them
+  /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
+  /proxy/<machine>/stats         latest snapshot of one machine
+  /proxy/<machine>/history       last 15 minutes, one point per sample
+  /proxy/<machine>/long          last 24 hours, one point per minute
+  /metrics                       Prometheus
+  /api/summary[/<machine>]       flat JSON for Homepage-style widgets
 
 Standard library only. Python 3.8+.
 """
@@ -29,7 +35,10 @@ import random
 import re
 import secrets
 import shutil
+import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -40,12 +49,14 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1.1"
+VERSION = "2.0.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
 DEFAULT_PORT = 9180
 HISTORY_SECONDS = 900
+LONG_STEP = 60               # seconds per point in the 24 h history
+LONG_KEEP = 86400
 PINS_JSON = "[]"          # replaced per machine by the hub with that machine's pinned services
 
 
@@ -81,9 +92,14 @@ def parse_size(s):
     return int(float(m.group(1)) * mult)
 
 
+# A flag or VAR=value whose name ends in a secret-looking word, with or without a prefix:
+#   --api-key X, --hf-token=X, OPENAI_API_KEY=X, AWS_SECRET_ACCESS_KEY=X, Authorization: Bearer X
+# Names that merely contain such a word (--max-tokens, --api-key-file, --tokenizer) are left alone.
+_SECRET_WORDS = (r"api[-_]?key|apikey|access[-_]?token|auth[-_]?token|token|secret(?:[-_](?:access[-_])?key)?|"
+                 r"password|passwd|pwd|bearer|credentials?|private[-_]?key")
 _SECRET_RE = re.compile(
-    r"(?i)((?:--?|\b)(?:api[-_]?key|apikey|access[-_]?token|auth[-_]?token|token|secret|password|passwd|pwd|"
-    r"hf[-_]?token|bearer|credentials?)(?:\s*[=:]\s*|\s+))(\"[^\"]*\"|'[^']*'|\S+)")
+    r"(?i)((?:--?)?\b[\w.-]*?(?:" + _SECRET_WORDS + r")(?:\s*[=:]\s*|\s+))(\"[^\"]*\"|'[^']*'|\S+)")
+_ENV_KEY_RE = re.compile(r"(\b[A-Z][A-Z0-9_]*_KEY=)(\"[^\"]*\"|'[^']*'|\S+)")      # STRIPE_KEY=..., SIGNING_KEY=...
 _URL_CRED_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@")
 
 
@@ -92,22 +108,92 @@ def redact(cmd):
     if not cmd:
         return cmd
     cmd = _SECRET_RE.sub(lambda m: m.group(1) + "***", str(cmd))
+    cmd = _ENV_KEY_RE.sub(lambda m: m.group(1) + "***", cmd)
     return _URL_CRED_RE.sub(lambda m: m.group(1) + "***@", cmd)
 
 
-def norm_host(h, default_port=DEFAULT_PORT):
-    h = (h or "").strip()
-    for pre in ("http://", "https://"):
-        if h.startswith(pre):
-            h = h[len(pre):]
-    h = h.split("/")[0]
-    if not h:
-        return ""
-    if h.startswith("["):              # [ipv6]:port
-        return h if "]:" in h else h + ":%d" % default_port
-    if h.count(":") == 1:
-        return h
-    return h + ":%d" % default_port
+def fnum(v):
+    """A finite number, or None. Used on values that came from a machine (untrusted)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if math.isfinite(v) else None
+
+
+def write_private(path, obj, indent=None):
+    """Write JSON readable only by this user, replacing the old file in one step."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=indent)
+    os.replace(tmp, path)
+
+
+class LineStream:
+    """Keeps one long-running command alive and hands each line it prints to on_line.
+
+    Some builds only flush their output in bursts when it goes to a pipe, and some don't support
+    looping at all. Either way `ok` turns False after a few tries and the caller polls instead.
+    """
+
+    def __init__(self, cmd, on_line, quiet=6.0, on_dead=None):
+        self.cmd, self.on_line, self.quiet, self.on_dead = cmd, on_line, quiet, on_dead
+        self.ok, self.last, self.proc, self.closed = True, 0.0, None, False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        fails = 0
+        while fails < 3 and not self.closed:
+            t0 = time.time()
+            try:
+                p = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
+            except Exception:
+                break
+            self.proc = p
+
+            def read(p=p):
+                try:
+                    for line in p.stdout:
+                        self.last = time.time()
+                        try:
+                            self.on_line(line)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            th = threading.Thread(target=read, daemon=True)
+            th.start()
+            stalled = False
+            while p.poll() is None:
+                time.sleep(0.5)
+                if time.time() - max(self.last, t0) > self.quiet:
+                    stalled = True
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    break
+            th.join(2)
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+            fails = fails + 1 if (stalled or time.time() - t0 < 10) else 0
+            time.sleep(1)
+        self.ok = False
+        if self.on_dead and not self.closed:
+            self.on_dead()
+
+    def fresh(self, age):
+        return self.ok and time.time() - self.last <= age
+
+    def close(self):
+        self.closed = True
+        try:
+            if self.proc:
+                self.proc.kill()
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------------- Linux host
@@ -191,58 +277,123 @@ class LinuxHost:
 
 # ----------------------------------------------------------------------------- NVIDIA
 
-class Nvidia:
-    FIELDS = ("index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,"
+GPU_FIELDS = ("index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,"
               "power.draw,power.limit,fan.speed,clocks.gr,clocks.mem,"
               "pcie.link.gen.current,pcie.link.width.current")
 
-    def __init__(self):
-        self.host = LinuxHost()
-        self.pcie = {}
-        threading.Thread(target=self._pcie_loop, daemon=True).start()
 
-    def _pcie_loop(self):
-        """PCIe RX/TX MB/s per GPU (nvidia-smi dmon samples for ~1 s)."""
+def parse_gpu_row(line):
+    """One CSV line of `nvidia-smi --query-gpu=GPU_FIELDS --format=csv,noheader,nounits` -> dict, or None."""
+    p = [x.strip() for x in line.split(",")]
+    if len(p) < 14:
+        return None
+    try:
+        idx = int(p[0])
+    except ValueError:
+        return None
+    mu, mt = num(p[4]), num(p[5])
+    return {
+        "index": idx, "name": p[1], "uuid": p[2],
+        "util": num(p[3]),
+        "mem_used": mu * MiB if mu is not None else None,
+        "mem_total": mt * MiB if mt is not None else None,
+        "temp": num(p[6]), "power": num(p[7]), "power_limit": num(p[8]),
+        "fan": num(p[9]), "clock_gr": num(p[10]), "clock_mem": num(p[11]),
+        "bus": ("PCIe GEN %s@%sx" % (p[12], p[13])) if num(p[12]) else None,
+    }
+
+
+class DmonParser:
+    """`nvidia-smi dmon -s ut` lines -> (gpu index, {enc, dec, pcie_rx, pcie_tx}).
+
+    The columns differ between driver versions (newer ones add jpg and ofa), so they are read from
+    the "# gpu sm mem enc dec ... rxpci txpci" header instead of being assumed.
+    """
+
+    def __init__(self):
+        self.cols = None
+
+    def feed(self, line):
+        s = line.strip()
+        if not s:
+            return None
+        if s.startswith("#"):
+            names = [n.lower() for n in s.lstrip("#").split()]
+            if names and names[0] == "gpu":
+                self.cols = names
+            return None
+        parts = s.split()
+        if not self.cols or not parts[0].isdigit() or len(parts) < len(self.cols):
+            return None
+        row = dict(zip(self.cols, parts))
+        return int(parts[0]), {"enc": num(row.get("enc")), "dec": num(row.get("dec")),
+                               "pcie_rx": num(row.get("rxpci")), "pcie_tx": num(row.get("txpci"))}
+
+
+class Nvidia:
+    """nvidia-smi is kept running in loop mode (one process for GPU stats, one for dmon) instead of being
+    started again every second. If loop mode doesn't work on a machine, each falls back to one run per sample."""
+
+    DMON = ["nvidia-smi", "dmon", "-s", "ut"]
+
+    def __init__(self, interval=1.0):
+        self.host = LinuxHost()
+        self.max_age = max(3.0, 3 * interval)
+        self.rows = {}          # index -> (time, row) from the looping query
+        self.dmon = {}          # index -> (time, {enc, dec, pcie_rx, pcie_tx})
+        self.dparse = DmonParser()
+        self.gstream = LineStream(
+            ["nvidia-smi", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits",
+             "-lms", str(max(250, int(interval * 1000)))], self._on_gpu, quiet=max(6.0, 4 * interval))
+        self.dstream = LineStream(self.DMON, self._on_dmon,
+                                  on_dead=lambda: threading.Thread(target=self._dmon_poll, daemon=True).start())
+
+    def _on_gpu(self, line):
+        row = parse_gpu_row(line)
+        if row:
+            self.rows[row["index"]] = (time.time(), row)
+
+    def _on_dmon(self, line):
+        r = self.dparse.feed(line)
+        if r:
+            self.dmon[r[0]] = (time.time(), r[1])
+
+    def _dmon_poll(self):
+        """Fallback: one short dmon run per second."""
         fails = 0
         while fails < 5:
-            out = run(["nvidia-smi", "dmon", "-s", "t", "-c", "1"], timeout=15)
-            d = {}
+            out = run(self.DMON + ["-c", "1"], timeout=15)
+            before = len(self.dmon), max([t for t, _ in self.dmon.values()] or [0])
             for l in out.splitlines():
-                parts = l.split()
-                if not parts or l.lstrip().startswith("#") or not parts[0].isdigit() or len(parts) < 3:
-                    continue
-                d[int(parts[0])] = (num(parts[1]), num(parts[2]))
-            if d:
-                fails = 0
-                self.pcie = d
-            else:
-                fails += 1
+                self._on_dmon(l)
+            after = len(self.dmon), max([t for t, _ in self.dmon.values()] or [0])
+            fails = 0 if after != before else fails + 1
             time.sleep(1)
 
+    def close(self):
+        self.gstream.close()
+        self.dstream.close()
+
+    def _gpu_rows(self):
+        now = time.time()
+        if self.gstream.ok:
+            rows = [r for t, r in list(self.rows.values()) if now - t <= self.max_age]
+            if rows:
+                return sorted(rows, key=lambda r: r["index"])
+        out = run(["nvidia-smi", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits"])
+        return [r for r in (parse_gpu_row(l) for l in out.strip().splitlines()) if r]
+
     def collect(self):
-        out = run(["nvidia-smi", "--query-gpu=" + self.FIELDS, "--format=csv,noheader,nounits"])
+        now = time.time()
         gpus, by_uuid = [], {}
-        for line in out.strip().splitlines():
-            p = [x.strip() for x in line.split(",")]
-            if len(p) < 14:
-                continue
-            try:
-                idx = int(p[0])
-            except ValueError:
-                continue
-            mu, mt = num(p[4]), num(p[5])
-            gpus.append({
-                "index": idx, "name": p[1],
-                "util": num(p[3]),
-                "mem_used": mu * MiB if mu is not None else None,
-                "mem_total": mt * MiB if mt is not None else None,
-                "temp": num(p[6]), "power": num(p[7]), "power_limit": num(p[8]),
-                "fan": num(p[9]), "clock_gr": num(p[10]), "clock_mem": num(p[11]),
-                "bus": ("PCIe GEN %s@%sx" % (p[12], p[13])) if num(p[12]) else None,
-                "pcie_rx": (self.pcie.get(idx) or (None, None))[0],
-                "pcie_tx": (self.pcie.get(idx) or (None, None))[1],
-            })
-            by_uuid[p[2]] = idx
+        for row in self._gpu_rows():
+            g = dict(row)
+            by_uuid[g.pop("uuid")] = g["index"]
+            t, d = self.dmon.get(g["index"]) or (0, {})
+            if now - t > 5:
+                d = {}
+            g.update(pcie_rx=d.get("pcie_rx"), pcie_tx=d.get("pcie_tx"), enc=d.get("enc"), dec=d.get("dec"))
+            gpus.append(g)
 
         procs, seen = [], set()
         out = run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
@@ -431,7 +582,8 @@ class Demo:
             return {"kind": "nvidia", "host": {"cpu": 9.0 + random.uniform(-2, 2), "mem_used": int(88 * GiB), "mem_total": int(251 * GiB)},
                     "gpus": [{"index": 0, "name": "NVIDIA A2", "util": round(18 + 6 * math.sin(t / 3)), "mem_used": int(1.6 * GiB),
                               "mem_total": int(15 * GiB), "temp": 47, "power": 24.5, "power_limit": 60, "fan": None,
-                              "clock_gr": 1770, "clock_mem": 6251, "bus": "PCIe GEN 4@8x", "pcie_rx": 42.0, "pcie_tx": 18.0}],
+                              "clock_gr": 1770, "clock_mem": 6251, "bus": "PCIe GEN 4@8x", "pcie_rx": 42.0, "pcie_tx": 18.0,
+                              "enc": round(12 + 5 * math.sin(t / 4)), "dec": round(31 + 8 * math.sin(t / 6))}],
                     "procs": [{"pid": 4100 + i, "user": "apps", "dev": 0, "type": "Compute", "gpu_mem": int(118 * MiB), "cpu": 6.0,
                                "host_mem": int(180 * MiB),
                                "command": "/usr/lib/ffmpeg/7.0/bin/ffmpeg -hwaccel cuda -rtsp_transport tcp -i rtsp://admin:***@10.0.50.%d:554/live0" % (21 + i)}
@@ -954,111 +1106,28 @@ def demo_services(mode):
              "kv_cache": round(0.35 + 0.25 * math.sin(t / 11), 3), "ttft_p50": 0.62, "ttft_p95": 1.85}]
 
 
-# ----------------------------------------------------------------------------- agent
+# ----------------------------------------------------------------------------- collector
 
-def detect():
+def detect(interval=1.0):
     if sys.platform == "darwin":
         out = run(["sysctl", "-n", "hw.optional.arm64"]).strip()
         if out == "1":
             return Apple()
     if shutil.which("nvidia-smi"):
-        return Nvidia()
+        return Nvidia(interval)
     return HostOnly()
-
-
-class Agent:
-    def __init__(self, args):
-        self.args = args
-        self.source = Demo(args.demo) if args.demo else detect()
-        self.hostname = args.name or socket.gethostname().split(".")[0]
-        self.lock = threading.Lock()
-        self.snap = {"kind": "starting", "gpus": [], "procs": [], "host": {}}
-        self.hist = {}
-        self.config_path = os.path.join(args.state_dir or HERE, "hosts.json")
-        self.hosts = self._load_hosts()
-        self.services = Services()
-        threading.Thread(target=self._loop, daemon=True).start()
-
-    # hosts list shown by the dashboard
-    def _load_hosts(self):
-        try:
-            with open(self.config_path) as f:
-                hosts = json.load(f).get("hosts", [])
-                return [h for h in (norm_host(x) for x in hosts) if h]
-        except Exception:
-            pass
-        seed = [h for h in (norm_host(x) for x in (self.args.hosts or "").split(",")) if h]
-        return seed
-
-    def save_hosts(self, hosts):
-        clean = []
-        for h in hosts:
-            h = norm_host(str(h))
-            if h and re.match(r"^[\w.\-\[\]:]+$", h) and h not in clean:
-                clean.append(h)
-        self.hosts = clean[:64]
-        try:
-            with open(self.config_path, "w") as f:
-                json.dump({"hosts": self.hosts}, f, indent=2)
-        except Exception as e:
-            sys.stderr.write("gpuwatch: could not save %s: %s\n" % (self.config_path, e))
-        return self.hosts
-
-    def _loop(self):
-        while True:
-            t0 = time.time()
-            try:
-                snap = self.source.collect()
-            except Exception as e:
-                snap = {"kind": "error", "error": str(e), "gpus": [], "procs": [], "host": {}}
-            snap.update(hostname=self.hostname, version=VERSION, ts=time.time(),
-                        interval=self.args.interval, services=self.services.snapshot())
-            with self.lock:
-                self.snap = snap
-                for g in snap.get("gpus", []):
-                    d = self.hist.setdefault(g["index"], deque())
-                    mp = (100.0 * g["mem_used"] / g["mem_total"]) if g.get("mem_used") is not None and g.get("mem_total") else None
-                    d.append((snap["ts"], g.get("util"), mp))
-                    while d and snap["ts"] - d[0][0] > HISTORY_SECONDS:
-                        d.popleft()
-            time.sleep(max(0.05, self.args.interval - (time.time() - t0)))
-
-    def snapshot(self):
-        with self.lock:
-            return dict(self.snap)
-
-    def history(self):
-        now = time.time()
-        with self.lock:
-            return {"now": now, "gpus": {str(k): [[round(now - t, 2), u, m] for t, u, m in v]
-                                         for k, v in self.hist.items()}}
-
-
-    def snapshots(self):
-        return [("localhost", self.snapshot(), None)]
-
-    # --- used by the HTTP handler
-    def config(self):
-        return {"mode": "agent", "hosts": self.hosts, "self": self.hostname, "version": VERSION}
-
-    def proxy(self, target, sub):
-        target = norm_host(target)
-        if target not in self.hosts:
-            return 403, {"error": "host not in saved list"}
-        try:
-            with urllib.request.urlopen("http://%s/%s" % (target, sub), timeout=3) as r:
-                return 200, r.read()
-        except Exception as e:
-            return 502, {"error": "unreachable: %s" % e}
 
 
 # ----------------------------------------------------------------------------- hub (agentless, SSH)
 
 def record_hist(hist, gpus, ts):
     for g in gpus or []:
-        d = hist.setdefault(g["index"], deque())
-        mp = (100.0 * g["mem_used"] / g["mem_total"]) if g.get("mem_used") is not None and g.get("mem_total") else None
-        d.append((ts, g.get("util"), mp))
+        idx = g.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < 64:
+            continue
+        d = hist.setdefault(idx, deque())
+        used, tot = fnum(g.get("mem_used")), fnum(g.get("mem_total"))
+        d.append((ts, fnum(g.get("util")), (100.0 * used / tot) if used is not None and tot else None))
         while d and ts - d[0][0] > HISTORY_SECONDS:
             d.popleft()
 
@@ -1067,6 +1136,87 @@ def hist_json(hist):
     now = time.time()
     return {"now": now, "gpus": {str(k): [[round(now - t, 2), u, m] for t, u, m in v]
                                  for k, v in hist.items()}}
+
+
+class LongHist:
+    """24 hours of one-minute averages for one machine, kept on disk across restarts.
+
+    Per GPU: [time, util %, memory %, power W, temperature C (the minute's maximum)].
+    Per machine: [time, GPU power W (all GPUs), tok/s (all model servers)].
+    """
+
+    def __init__(self, saved=None):
+        self.gpus, self.node = {}, deque()
+        self.bucket, self.acc = None, None
+        saved = saved if isinstance(saved, dict) else {}
+        ok = lambda p, n: isinstance(p, list) and len(p) == n and fnum(p[0]) is not None
+        gp = saved.get("gpus")
+        for k, pts in (gp.items() if isinstance(gp, dict) else []):
+            if re.match(r"^\d{1,2}$", str(k)) and isinstance(pts, list):
+                self.gpus[str(k)] = deque(p for p in pts if ok(p, 5))
+        nd = saved.get("node")
+        self.node = deque(p for p in (nd if isinstance(nd, list) else []) if ok(p, 3))
+        self._trim(time.time())
+
+    @staticmethod
+    def _acc(a, key, v):
+        if v is not None:
+            x = a.setdefault(key, [0.0, 0])
+            x[0] += v
+            x[1] += 1
+
+    def add(self, ts, gpus, tps):
+        b = int(ts // LONG_STEP)
+        if self.bucket is not None and b != self.bucket:
+            self._flush()
+        self.bucket = b
+        if self.acc is None:
+            self.acc = {"g": {}, "n": {}}
+        total, known = 0.0, False
+        for g in gpus:
+            idx = g.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < 64:
+                continue
+            a = self.acc["g"].setdefault(str(idx), {})
+            used, tot = fnum(g.get("mem_used")), fnum(g.get("mem_total"))
+            self._acc(a, "u", fnum(g.get("util")))
+            self._acc(a, "m", (100.0 * used / tot) if used is not None and tot else None)
+            p, t = fnum(g.get("power")), fnum(g.get("temp"))
+            self._acc(a, "p", p)
+            if t is not None:
+                a["t"] = max(a.get("t", t), t)
+            if p is not None:
+                total, known = total + p, True
+        self._acc(self.acc["n"], "p", total if known else None)
+        self._acc(self.acc["n"], "s", tps)
+
+    def _flush(self):
+        if self.acc is None or self.bucket is None:
+            return
+        ts = (self.bucket + 1) * LONG_STEP
+        avg = lambda a, k: round(a[k][0] / a[k][1], 1) if k in a else None
+        for k, a in self.acc["g"].items():
+            self.gpus.setdefault(k, deque()).append(
+                [ts, avg(a, "u"), avg(a, "m"), avg(a, "p"), round(a["t"], 1) if "t" in a else None])
+        n = self.acc["n"]
+        self.node.append([ts, avg(n, "p"), avg(n, "s")])
+        self.acc = None
+        self._trim(ts)
+
+    def _trim(self, now):
+        for d in list(self.gpus.values()) + [self.node]:
+            while d and now - d[0][0] > LONG_KEEP:
+                d.popleft()
+        for k in [k for k, d in self.gpus.items() if not d]:
+            del self.gpus[k]
+
+    def dump(self):
+        return {"gpus": {k: list(v) for k, v in self.gpus.items()}, "node": list(self.node)}
+
+    def to_json(self):
+        now = time.time()
+        age = lambda pts: [[max(0, round(now - p[0]))] + list(p[1:]) for p in pts]
+        return {"step": LONG_STEP, "gpus": {k: age(v) for k, v in self.gpus.items()}, "node": age(self.node)}
 
 
 _USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
@@ -1133,7 +1283,7 @@ def friendly_ssh_error(lines, got_data):
     if "permission denied" in low:
         return "SSH key not authorized on this machine (Manage machines shows the key)"
     if "host key verification failed" in low or "remote host identification has changed" in low:
-        return "host key changed - delete its line from data/ssh/known_hosts"
+        return "host key changed - if you expected that (reinstall, new hardware), use Trust new host key"
     if "python3: command not found" in low or "python3: not found" in low:
         return "python3 not found on this machine"
     if "xcode-select" in low or "no developer tools" in low:
@@ -1160,11 +1310,16 @@ DEMO_FLEET = [  # target, hostname, demo mode
 class Remote:
     """One persistent SSH session that runs the collector remotely and streams JSON lines back."""
 
-    def __init__(self, hub, target):
+    def __init__(self, hub, target, saved=None):
         self.hub, self.target = hub, target
         self.lock = threading.Lock()
         self.snap, self.err, self.hist = None, "connecting", {}
         self.stopped, self.proc = False, None
+        saved = saved if isinstance(saved, dict) else {}
+        self.long = LongHist(saved.get("long"))
+        self.energy_wh = fnum(saved.get("energy_wh")) or 0.0          # GPU energy since energy_since
+        self.energy_since = fnum(saved.get("energy_since")) or time.time()
+        self.last_ts = 0.0
         threading.Thread(target=self._run, daemon=True).start()
 
     def restart(self):
@@ -1177,22 +1332,49 @@ class Remote:
 
     def close(self):
         self.stopped = True
-        try:
-            if self.proc:
-                self.proc.kill()
-        except Exception:
-            pass
+        self.restart()
+
+    def _ingest(self, snap):
+        """Take one snapshot from the machine: latest values, both histories and the energy counter."""
+        now = time.time()
+        snap["ts"] = now
+        gpus = [g for g in (snap.get("gpus") if isinstance(snap.get("gpus"), list) else []) if isinstance(g, dict)]
+        svcs = [x for x in (snap.get("services") if isinstance(snap.get("services"), list) else []) if isinstance(x, dict)]
+        pows = [p for p in (fnum(g.get("power")) for g in gpus) if p is not None]
+        tpss = [t for t in (fnum(x.get("tps")) for x in svcs) if t is not None]
+        with self.lock:
+            if pows and self.last_ts:
+                self.energy_wh += sum(pows) * min(now - self.last_ts, 5.0) / 3600.0
+            self.last_ts = now
+            self.snap, self.err = snap, None
+            record_hist(self.hist, gpus, now)
+            self.long.add(now, gpus, sum(tpss) if tpss else None)
+
+    def stalled(self):
+        """The session is up but the collector stopped sending (hung nvidia-smi, frozen machine...)."""
+        with self.lock:
+            return bool(self.snap) and not self.err and time.time() - self.last_ts > self.hub.stale_after
+
+    def view(self):
+        """(snapshot, None) or (None, error). The snapshot carries the hub's energy counter too."""
+        with self.lock:
+            if self.err or not self.snap:
+                return None, self.err or "connecting"
+            age = time.time() - self.last_ts
+            if age > self.hub.stale_after:
+                return None, "stalled: no data for %d s, reconnecting" % age
+            return dict(self.snap, energy_wh=round(self.energy_wh, 3), energy_since=self.energy_since), None
+
+    def dump(self):
+        with self.lock:
+            return {"energy_wh": round(self.energy_wh, 3), "energy_since": self.energy_since, "long": self.long.dump()}
 
     def _demo(self, name, mode):
         src = Demo(mode)
         while not self.stopped:
             snap = src.collect()
             snap.update(hostname=name, version=VERSION, interval=self.hub.interval, services=demo_services(mode))
-            now = time.time()
-            snap["ts"] = now
-            with self.lock:
-                self.snap, self.err = snap, None
-                record_hist(self.hist, snap.get("gpus"), now)
+            self._ingest(snap)
             time.sleep(self.hub.interval)
 
     def _run(self):
@@ -1248,11 +1430,7 @@ class Remote:
                     if not isinstance(snap, dict):
                         continue
                     got, backoff = True, 3
-                    now = time.time()
-                    snap["ts"] = now
-                    with self.lock:
-                        self.snap, self.err = snap, None
-                        record_hist(self.hist, snap.get("gpus"), now)
+                    self._ingest(snap)
                 p.wait()
                 time.sleep(0.2)
                 msg = friendly_ssh_error(list(errlines), got)
@@ -1267,9 +1445,12 @@ class Remote:
 
 
 class Hub:
+    SAVE_EVERY = 300        # seconds between writes of data/history.json
+
     def __init__(self, args):
         self.args = args
         self.interval = args.interval
+        self.stale_after = max(15.0, 5 * self.interval)     # no sample for this long = stalled
         data = args.state_dir or os.environ.get("GPUWATCH_DATA") or "/data"
         sshdir = os.path.join(data, "ssh")
         os.makedirs(sshdir, mode=0o700, exist_ok=True)
@@ -1289,12 +1470,20 @@ class Hub:
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
         self.auth = Auth(data)
         self.config_path = os.path.join(data, "hosts.json")
+        self.history_path = os.path.join(data, "history.json")
         try:
             os.chmod(data, 0o700)
-            for f in ("hosts.json", "auth.json"):
+            for f in ("hosts.json", "auth.json", "sessions.json", "history.json"):
                 if os.path.exists(os.path.join(data, f)):
                     os.chmod(os.path.join(data, f), 0o600)
         except OSError:
+            pass
+        self.saved = {}         # per machine: 24 h history and the energy counter from the last run
+        try:
+            with open(self.history_path) as f:
+                m = json.load(f).get("machines")
+            self.saved = m if isinstance(m, dict) else {}
+        except Exception:
             pass
         self.remotes = {}
         self.lock = threading.Lock()
@@ -1311,6 +1500,9 @@ class Hub:
                 hosts = [t for t, _, _ in DEMO_FLEET]
         self.hosts = []
         self._apply([h for h in (norm_target(x) for x in hosts) if h])
+        self.saved = {}
+        self.mqtt = Mqtt.from_env(self)
+        threading.Thread(target=self._maintain, daemon=True).start()
 
     def _apply(self, hosts):
         with self.lock:
@@ -1319,8 +1511,33 @@ class Hub:
                     self.remotes.pop(t).close()
             for t in hosts:
                 if t not in self.remotes:
-                    self.remotes[t] = Remote(self, t)
+                    self.remotes[t] = Remote(self, t, self.saved.get(t))
             self.hosts = hosts
+
+    def _maintain(self):
+        """Reconnect machines whose collector went quiet, and save the 24 h history now and then."""
+        last_save = time.time()
+        while True:
+            time.sleep(5)
+            try:
+                with self.lock:
+                    remotes = list(self.remotes.values())
+                for r in remotes:
+                    if r.stalled():
+                        r.restart()
+                if time.time() - last_save >= self.SAVE_EVERY:
+                    last_save = time.time()
+                    self.save_state()
+            except Exception as e:
+                sys.stderr.write("gpuwatch: maintenance: %s\n" % e)
+
+    def save_state(self):
+        with self.lock:
+            remotes = dict(self.remotes)
+        try:
+            write_private(self.history_path, {"v": 1, "machines": {t: r.dump() for t, r in remotes.items()}})
+        except Exception as e:
+            sys.stderr.write("gpuwatch: could not save %s: %s\n" % (self.history_path, e))
 
     def save_hosts(self, hosts, pins=None):
         clean = []
@@ -1344,19 +1561,30 @@ class Hub:
                     self.remotes[t].restart()
         self.pins = {t: v for t, v in self.pins.items() if t in self.hosts}
         try:
-            fd = os.open(self.config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump({"hosts": self.hosts, "pins": self.pins}, f, indent=2)
-            os.chmod(self.config_path, 0o600)
+            write_private(self.config_path, {"hosts": self.hosts, "pins": self.pins}, indent=2)
         except Exception as e:
             sys.stderr.write("gpuwatch: could not save %s: %s\n" % (self.config_path, e))
         return self.hosts
 
-    def snapshot(self):
-        return {"kind": "hub", "hostname": self.hostname, "version": VERSION, "gpus": [], "procs": [], "host": {}}
-
-    def history(self):
-        return {"now": time.time(), "gpus": {}}
+    def forget_host_key(self, target):
+        """Drop a machine's pinned SSH host key so the next connection pins the new one."""
+        target = norm_target(str(target or ""))
+        r = self.remotes.get(target)
+        if not r:
+            return False
+        try:
+            _, host, port = parse_target(target, self.ssh_user)
+        except ValueError:
+            return False
+        name = host if port == "22" else "[%s]:%s" % (host, port)
+        subprocess.run(["ssh-keygen", "-q", "-R", name, "-f", self.known_hosts],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        try:
+            os.remove(self.known_hosts + ".old")
+        except OSError:
+            pass
+        r.restart()
+        return True
 
     def config(self):
         # keys are write-only: the page sees that a key is set, never the key itself
@@ -1364,51 +1592,274 @@ class Hub:
                 for t, v in self.pins.items()}
         return {"mode": "hub", "hosts": self.hosts, "self": self.hostname, "version": VERSION,
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
-                "api_token": self.auth.api_token, "hub_ip": self.hub_ip}
+                "api_token": self.auth.api_token, "hub_ip": self.hub_ip,
+                "mqtt": self.mqtt.status() if self.mqtt else None}
 
     def snapshots(self):
-        out = []
         with self.lock:
             remotes = [(t, self.remotes[t]) for t in self.hosts if t in self.remotes]
-        for t, r in remotes:
-            with r.lock:
-                out.append((t, None if r.err else r.snap, r.err))
-        return out
+        return [(t,) + r.view() for t, r in remotes]
 
     def proxy(self, target, sub):
         r = self.remotes.get(norm_target(target))
         if not r:
             return 403, {"error": "host not in saved list"}
-        with r.lock:
-            if sub == "history":
+        if sub == "history":
+            with r.lock:
                 return 200, hist_json(r.hist)
-            if r.err:
-                return (503 if r.err == "connecting" else 502), {"error": r.err}
-            return 200, r.snap
+        if sub == "long":
+            with r.lock:
+                return 200, r.long.to_json()
+        snap, err = r.view()
+        if err:
+            return (503 if err == "connecting" else 502), {"error": err}
+        return 200, snap
+
+
+# ----------------------------------------------------------------------------- MQTT (Home Assistant)
+
+def _mqtt_len(n):
+    out = bytearray()
+    while True:
+        b, n = n % 128, n // 128
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _mqtt_str(s):
+    b = s if isinstance(s, bytes) else str(s).encode("utf-8")
+    return struct.pack("!H", len(b)) + b
+
+
+def mqtt_connect_packet(client_id, user=None, password=None, will_topic=None, will_msg="", keepalive=60):
+    flags = 0x02                                    # clean session
+    payload = _mqtt_str(client_id)
+    if will_topic:
+        flags |= 0x04 | 0x20                        # will, retained
+        payload += _mqtt_str(will_topic) + _mqtt_str(will_msg)
+    if user:
+        flags |= 0x80
+        payload += _mqtt_str(user)
+        if password:
+            flags |= 0x40
+            payload += _mqtt_str(password)
+    body = _mqtt_str("MQTT") + bytes([4, flags]) + struct.pack("!H", keepalive) + payload
+    return b"\x10" + _mqtt_len(len(body)) + body
+
+
+def mqtt_publish_packet(topic, payload, retain=False):
+    body = _mqtt_str(topic) + (payload if isinstance(payload, bytes) else str(payload).encode("utf-8"))
+    return bytes([0x30 | (1 if retain else 0)]) + _mqtt_len(len(body)) + body
+
+
+# what Home Assistant gets per machine: (key in the state JSON, name, unit, device_class, state_class, icon)
+HA_SENSORS = [
+    ("gpu_util", "GPU utilization", "%", None, "measurement", "mdi:expansion-card"),
+    ("gpu_util_max", "GPU utilization (busiest GPU)", "%", None, "measurement", "mdi:expansion-card"),
+    ("mem_percent", "GPU memory", "%", None, "measurement", "mdi:memory"),
+    ("mem_used_gb", "GPU memory used", "GiB", "data_size", "measurement", None),
+    ("mem_free_gb", "GPU memory free", "GiB", "data_size", "measurement", None),
+    ("power_w", "GPU power", "W", "power", "measurement", None),
+    ("energy_kwh", "GPU energy", "kWh", "energy", "total_increasing", None),
+    ("temp_max_c", "GPU temperature", "°C", "temperature", "measurement", None),
+    ("tps", "Tokens per second", "tok/s", None, "measurement", "mdi:speedometer"),
+    ("tps_per_watt", "Efficiency", "tok/s/W", None, "measurement", "mdi:leaf"),
+    ("running", "Requests running", None, None, "measurement", "mdi:play-circle-outline"),
+    ("queued", "Requests queued", None, None, "measurement", "mdi:tray-full"),
+    ("cpu_percent", "CPU", "%", None, "measurement", "mdi:cpu-64-bit"),
+    ("ram_percent", "RAM", "%", None, "measurement", "mdi:memory"),
+    ("model", "Model", None, None, None, "mdi:brain"),
+]
+
+
+class Mqtt:
+    """Publishes every machine's summary to an MQTT broker, with Home Assistant discovery.
+
+    A deliberately small MQTT 3.1.1 client (QoS 0, publish only) so the hub stays standard-library only.
+      <prefix>/status                    online / offline (last will)
+      <prefix>/fleet                     fleet totals (JSON)
+      <prefix>/<machine>/availability    online / offline
+      <prefix>/<machine>/state           the same JSON as /api/summary/<machine>
+    """
+
+    @classmethod
+    def from_env(cls, hub):
+        host = os.environ.get("GPUWATCH_MQTT_HOST", "").strip()
+        return cls(hub, host) if host else None
+
+    def __init__(self, hub, host):
+        env = os.environ.get
+        self.hub, self.host = hub, host
+        self.tls = env("GPUWATCH_MQTT_TLS", "") not in ("", "0", "false", "no")
+        try:
+            self.port = int(env("GPUWATCH_MQTT_PORT", "") or (8883 if self.tls else 1883))
+        except ValueError:
+            self.port = 8883 if self.tls else 1883
+        self.user, self.password = env("GPUWATCH_MQTT_USER", "") or None, env("GPUWATCH_MQTT_PASSWORD", "") or None
+        self.prefix = re.sub(r"[^\w/-]", "", env("GPUWATCH_MQTT_PREFIX", "") or "gpuwatch").strip("/") or "gpuwatch"
+        disc = env("GPUWATCH_MQTT_DISCOVERY", "homeassistant")
+        self.discovery = re.sub(r"[^\w/-]", "", disc).strip("/") if disc.lower() not in ("0", "off", "false", "no") else ""
+        self.interval = max(2.0, _env_float("GPUWATCH_MQTT_INTERVAL", 10))
+        self.sock, self.connected, self.error = None, False, "connecting"
+        self.announced, self.avail = {}, {}
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def status(self):
+        return {"broker": "%s:%d" % (self.host, self.port), "connected": self.connected,
+                "error": None if self.connected else self.error, "prefix": self.prefix,
+                "discovery": self.discovery or None}
+
+    @staticmethod
+    def machine_id(target):
+        return re.sub(r"[^A-Za-z0-9]+", "_", target).strip("_").lower() or "machine"
+
+    # --- wire
+    def _connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=10)
+        if self.tls:
+            import ssl
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+        sock.settimeout(10)
+        sock.sendall(mqtt_connect_packet("gpuwatch-" + secrets.token_hex(4), self.user, self.password,
+                                         self.prefix + "/status", "offline", keepalive=int(self.interval * 6)))
+        ack = b""
+        while len(ack) < 4:
+            chunk = sock.recv(4 - len(ack))
+            if not chunk:
+                raise OSError("broker closed the connection")
+            ack += chunk
+        if ack[0] != 0x20 or ack[3] != 0:
+            raise OSError({4: "bad username or password", 5: "not authorized"}.get(ack[3], "connection refused (code %d)" % ack[3]))
+        self.sock = sock
+        self._pub(self.prefix + "/status", "online", retain=True)
+
+    def _pub(self, topic, payload, retain=False):
+        self.sock.sendall(mqtt_publish_packet(topic, payload, retain))
+
+    def _drain(self):
+        """Read and drop whatever the broker sent (ping replies); notice a closed connection."""
+        while select.select([self.sock], [], [], 0)[0]:
+            if not self.sock.recv(4096):
+                raise OSError("broker closed the connection")
+
+    def _run(self):
+        backoff = 5
+        while True:
+            try:
+                self._connect()
+                self.connected, self.error, backoff = True, None, 5
+                self.announced, self.avail = {}, {}      # the broker may have restarted: say everything again
+                while True:
+                    self.publish_all()
+                    self.sock.sendall(b"\xc0\x00")        # ping, so a dead connection is noticed
+                    time.sleep(self.interval)
+                    self._drain()
+            except Exception as e:
+                msg = str(e) or e.__class__.__name__
+                if msg != self.error:
+                    sys.stderr.write("gpuwatch: MQTT %s:%d: %s\n" % (self.host, self.port, msg))
+                self.connected, self.error = False, msg
+            try:
+                if self.sock:
+                    self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+            time.sleep(backoff)
+            backoff = min(300, backoff * 2)
+
+    # --- content
+    def _configs(self, mid, name, snap):
+        """Home Assistant discovery messages for one machine: [(topic, config or None to remove)]."""
+        base = "%s/%s" % (self.prefix, mid)
+        gpus = [g for g in (snap or {}).get("gpus") or [] if isinstance(g, dict)]
+        names = sorted({str(g.get("name") or "") for g in gpus} - {""})
+        dev = {"identifiers": ["gpuwatch_" + mid], "name": name, "manufacturer": "gpuwatch",
+               "model": (("%d× " % len(gpus)) if len(gpus) > 1 else "") + " + ".join(names) if names else "no GPU",
+               "sw_version": VERSION}
+        avail = [{"topic": base + "/availability"}, {"topic": self.prefix + "/status"}]
+        out = []
+        for key, label, unit, dclass, sclass, icon in HA_SENSORS:
+            cfg = {"name": label, "unique_id": "gpuwatch_%s_%s" % (mid, key), "state_topic": base + "/state",
+                   "value_template": "{{ value_json.%s }}" % key, "availability": avail, "availability_mode": "all",
+                   "device": dev}
+            for k, v in (("unit_of_measurement", unit), ("device_class", dclass), ("state_class", sclass), ("icon", icon)):
+                if v:
+                    cfg[k] = v
+            out.append(("%s/sensor/gpuwatch_%s/%s/config" % (self.discovery, mid, key), cfg))
+        out.append(("%s/binary_sensor/gpuwatch_%s/online/config" % (self.discovery, mid),
+                    {"name": "Reporting", "unique_id": "gpuwatch_%s_online" % mid, "state_topic": base + "/availability",
+                     "payload_on": "online", "payload_off": "offline", "device_class": "connectivity",
+                     "availability": [{"topic": self.prefix + "/status"}], "device": dev}))
+        return out
+
+    def publish_all(self):
+        snaps = self.hub.snapshots()
+        seen = set()
+        for target, snap, err in snaps:
+            mid = self.machine_id(target)
+            seen.add(mid)
+            base = "%s/%s" % (self.prefix, mid)
+            if snap and self.discovery:
+                name = str(snap.get("hostname") or target)[:80]
+                if self.announced.get(mid) != name:
+                    for topic, cfg in self._configs(mid, name, snap):
+                        self._pub(topic, json.dumps(cfg), retain=True)
+                    self.announced[mid] = name
+            state = "online" if snap else "offline"
+            if self.avail.get(mid) != state:
+                self._pub(base + "/availability", state, retain=True)
+                self.avail[mid] = state
+            if snap:
+                self._pub(base + "/state", json.dumps(summary_one(target, snap, None)))
+        for mid in [m for m in self.announced if m not in seen]:      # machine removed: take its entities away
+            for topic, _ in self._configs(mid, "", None):
+                self._pub(topic, b"", retain=True)
+            self._pub("%s/%s/availability" % (self.prefix, mid), b"", retain=True)
+            self.announced.pop(mid, None)
+            self.avail.pop(mid, None)
+        self._pub(self.prefix + "/fleet", json.dumps(summary_all(snaps)))
 
 
 # ----------------------------------------------------------------------------- authentication
 
+PBKDF2_ITERS = 600000       # OWASP guidance for PBKDF2-HMAC-SHA256
+
+
 class Auth:
-    """Password login (PBKDF2 hash on disk), in-memory sessions, and a read-only API token."""
+    """Password login (PBKDF2 hash on disk), sessions that survive a restart, and a read-only API token."""
     SESSION_DAYS = 30
 
     def __init__(self, data_dir):
         self.path = os.path.join(data_dir, "auth.json")
+        self.sessions_path = os.path.join(data_dir, "sessions.json")
         self.lock = threading.Lock()
         self.fail_lock = threading.Lock()
         self.fails = 0
-        self.sessions = {}
         cfg = {}
         try:
             with open(self.path) as f:
                 cfg = json.load(f)
         except Exception:
             pass
+        # only a hash of each session token is stored, so the file can't be used to sign in
+        self.sessions = {}
+        try:
+            with open(self.sessions_path) as f:
+                now = time.time()
+                self.sessions = {k: v for k, v in json.load(f).items()
+                                 if isinstance(k, str) and len(k) == 64 and fnum(v) and v > now}
+        except Exception:
+            pass
         env_pw = os.environ.get("GPUWATCH_PASSWORD", "")
         if env_pw:
             if not (cfg.get("pw") and self._verify(env_pw, cfg["pw"])):
+                if cfg.get("pw"):
+                    self.sessions = {}                 # the password was changed: sign everyone out
                 cfg["pw"] = self._hash(env_pw)
+            elif self._iters(cfg["pw"]) < PBKDF2_ITERS:
+                cfg["pw"] = self._hash(env_pw)         # same password, stronger hash
         elif not cfg.get("pw"):
             pw = secrets.token_urlsafe(18)
             cfg["pw"] = self._hash(pw)
@@ -1420,24 +1871,45 @@ class Auth:
         cfg["api_token"] = env_tok or cfg.get("api_token") or secrets.token_urlsafe(24)
         self.api_token = cfg["api_token"]
         self.pw = cfg["pw"]
+        self.cfg = cfg
+        self._save()
+        self._save_sessions()
+
+    def _save(self):
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(cfg, f)
-            os.chmod(self.path, 0o600)
+            write_private(self.path, self.cfg)
         except Exception as e:
             sys.stderr.write("gpuwatch: could not save %s: %s\n" % (self.path, e))
 
+    def _save_sessions(self):
+        try:
+            write_private(self.sessions_path, self.sessions)
+        except Exception as e:
+            sys.stderr.write("gpuwatch: could not save %s: %s\n" % (self.sessions_path, e))
+
     @staticmethod
-    def _hash(pw, salt=None, it=310000):
+    def _sid(tok):
+        return hashlib.sha256(tok.encode("utf-8", "replace")).hexdigest()
+
+    @staticmethod
+    def _hash(pw, salt=None, it=PBKDF2_ITERS):
         salt = salt or secrets.token_bytes(16)
         dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, it)
         return "pbkdf2_sha256$%d$%s$%s" % (it, base64.b64encode(salt).decode(), base64.b64encode(dk).decode())
 
     @staticmethod
+    def _iters(stored):
+        try:
+            return int(stored.split("$")[1])
+        except Exception:
+            return 0
+
+    @staticmethod
     def _verify(pw, stored):
         try:
             algo, it, salt, dk = stored.split("$")
+            if not 1 <= int(it) <= 10000000:
+                return False
             calc = hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(salt), int(it))
             return hmac.compare_digest(calc, base64.b64decode(dk))
         except Exception:
@@ -1453,21 +1925,28 @@ class Auth:
         self.fails = 0
         tok = secrets.token_urlsafe(32)
         with self.lock:
+            if self._iters(self.pw) < PBKDF2_ITERS:       # hash made by an older version: upgrade it now
+                self.pw = self.cfg["pw"] = self._hash(pw)
+                self._save()
             now = time.time()
             self.sessions = {k: v for k, v in self.sessions.items() if v > now}
-            self.sessions[tok] = now + self.SESSION_DAYS * 86400
+            self.sessions[self._sid(tok)] = now + self.SESSION_DAYS * 86400
+            self._save_sessions()
         return tok
 
     def valid(self, tok):
-        if not tok:
+        if not tok or len(tok) > 200:
             return False
         with self.lock:
-            exp = self.sessions.get(tok)
+            exp = self.sessions.get(self._sid(tok))
         return bool(exp and exp > time.time())
 
     def logout(self, tok):
+        if not tok or len(tok) > 200:
+            return
         with self.lock:
-            self.sessions.pop(tok, None)
+            if self.sessions.pop(self._sid(tok), None) is not None:
+                self._save_sessions()
 
     def token_ok(self, header):
         if not header or not header.startswith("Bearer "):
@@ -1495,63 +1974,104 @@ def _lbl(**kw):
                           for k, v in kw.items()) + "}"
 
 
+def _dicts(v):
+    return [x for x in (v if isinstance(v, list) else []) if isinstance(x, dict)]
+
+
+def _efficiency(tps, watts):
+    """tok/s per watt = tokens per joule (GPU power only). None unless both are known and non-zero."""
+    return round(tps / watts, 3) if tps and watts and watts > 0 else None
+
+
 def prometheus(snaps):
-    lines = []
-    def g(name, help_, rows):
-        lines.append("# HELP gpuwatch_%s %s" % (name, help_))
-        lines.append("# TYPE gpuwatch_%s gauge" % name)
-        for labels, v in rows:
-            if v is not None:
-                lines.append("gpuwatch_%s%s %s" % (name, labels, float(v)))
-    up, util, mu, mt, pw, tp, hc, hm, hmt, sr, sq, st, sp, kv, t50, t95 = ([] for _ in range(16))
+    fams, order = {}, []
+
+    def add(name, help_, labels, v, typ="gauge"):
+        v = fnum(v)
+        if v is None:
+            return
+        if name not in fams:
+            fams[name] = (help_, typ, [])
+            order.append(name)
+        fams[name][2].append((labels, v))
+
+    add("build_info", "gpuwatch hub version", _lbl(version=VERSION), 1)
     for target, snap, err in snaps:
         host = (snap or {}).get("hostname") or target
-        up.append((_lbl(target=target, host=host), 0 if snap is None else 1))
+        M = dict(target=target, host=host)
+        add("up", "1 if the machine is reporting", _lbl(**M), 0 if snap is None else 1)
         if not snap:
             continue
-        for gp in snap.get("gpus") or []:
-            L = _lbl(target=target, host=host, gpu=gp.get("index"), name=gp.get("name"))
-            util.append((L, gp.get("util"))); mu.append((L, gp.get("mem_used"))); mt.append((L, gp.get("mem_total")))
-            pw.append((L, gp.get("power"))); tp.append((L, gp.get("temp")))
-        ho = snap.get("host") or {}
-        L = _lbl(target=target, host=host)
-        hc.append((L, ho.get("cpu"))); hm.append((L, ho.get("mem_used"))); hmt.append((L, ho.get("mem_total")))
-        for sv in snap.get("services") or []:
-            L = _lbl(target=target, host=host, service=sv.get("name"), kind=sv.get("kind"), port=sv.get("port"),
-                     model=(sv.get("models") or [""])[0])
-            sr.append((L, sv.get("running"))); sq.append((L, sv.get("queued"))); st.append((L, sv.get("tps")))
-            sp.append((L, sv.get("prefill_tps"))); kv.append((L, sv.get("kv_cache")))
-            t50.append((L, sv.get("ttft_p50"))); t95.append((L, sv.get("ttft_p95")))
-    g("up", "1 if the machine is reporting", up)
-    g("gpu_utilization_percent", "GPU utilization", util)
-    g("gpu_memory_used_bytes", "GPU memory used (Apple: GPU-allocated)", mu)
-    g("gpu_memory_total_bytes", "GPU memory total (Apple: wired limit)", mt)
-    g("gpu_power_watts", "GPU power draw", pw)
-    g("gpu_temperature_celsius", "GPU temperature", tp)
-    g("host_cpu_percent", "Host CPU", hc)
-    g("host_memory_used_bytes", "Host RAM used", hm)
-    g("host_memory_total_bytes", "Host RAM total", hmt)
-    g("service_requests_running", "Requests running in a detected model server", sr)
-    g("service_requests_queued", "Requests waiting in a detected model server", sq)
-    g("service_tokens_per_second", "Generation tokens per second", st)
-    g("service_prefill_tokens_per_second", "Prompt (prefill) tokens per second", sp)
-    g("service_kv_cache_usage_ratio", "KV cache usage (0-1)", kv)
-    g("service_ttft_p50_seconds", "Time to first token, median over the last minute", t50)
-    g("service_ttft_p95_seconds", "Time to first token, 95th percentile over the last minute", t95)
+        add("sample_age_seconds", "Age of the newest sample from the machine", _lbl(**M), time.time() - (fnum(snap.get("ts")) or 0))
+        total_w, known_w = 0.0, False
+        for gp in _dicts(snap.get("gpus")):
+            L = _lbl(gpu=gp.get("index"), name=gp.get("name"), **M)
+            add("gpu_utilization_percent", "GPU utilization", L, gp.get("util"))
+            add("gpu_memory_used_bytes", "GPU memory used (Apple: GPU-allocated)", L, gp.get("mem_used"))
+            add("gpu_memory_total_bytes", "GPU memory total (Apple: wired limit)", L, gp.get("mem_total"))
+            add("gpu_power_watts", "GPU power draw", L, gp.get("power"))
+            add("gpu_power_limit_watts", "GPU power limit", L, gp.get("power_limit"))
+            add("gpu_temperature_celsius", "GPU temperature", L, gp.get("temp"))
+            add("gpu_fan_speed_percent", "GPU fan speed", L, gp.get("fan"))
+            add("gpu_clock_graphics_mhz", "GPU graphics clock", L, gp.get("clock_gr"))
+            add("gpu_clock_memory_mhz", "GPU memory clock", L, gp.get("clock_mem"))
+            add("gpu_encoder_utilization_percent", "Video encoder utilization (NVIDIA)", L, gp.get("enc"))
+            add("gpu_decoder_utilization_percent", "Video decoder utilization (NVIDIA)", L, gp.get("dec"))
+            add("gpu_pcie_rx_megabytes_per_second", "PCIe receive throughput (NVIDIA)", L, gp.get("pcie_rx"))
+            add("gpu_pcie_tx_megabytes_per_second", "PCIe transmit throughput (NVIDIA)", L, gp.get("pcie_tx"))
+            if fnum(gp.get("power")) is not None:
+                total_w, known_w = total_w + fnum(gp.get("power")), True
+        for pr in _dicts(snap.get("procs"))[:64]:
+            cmd = str(pr.get("command") or "").split(" ")[0].rsplit("/", 1)[-1][:60]
+            add("process_gpu_memory_bytes", "GPU memory held by a process (NVIDIA)",
+                _lbl(gpu=pr.get("dev"), pid=pr.get("pid"), user=pr.get("user"), command=cmd, **M), pr.get("gpu_mem"))
+        ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
+        add("host_cpu_percent", "Host CPU", _lbl(**M), ho.get("cpu"))
+        add("host_memory_used_bytes", "Host RAM used", _lbl(**M), ho.get("mem_used"))
+        add("host_memory_total_bytes", "Host RAM total", _lbl(**M), ho.get("mem_total"))
+        tps_all = 0.0
+        for sv in _dicts(snap.get("services")):
+            models = sv.get("models") if isinstance(sv.get("models"), list) else []
+            L = _lbl(service=sv.get("name"), kind=sv.get("kind"), port=sv.get("port"), model=(models or [""])[0], **M)
+            add("service_requests_running", "Requests running in a detected model server", L, sv.get("running"))
+            add("service_requests_queued", "Requests waiting in a detected model server", L, sv.get("queued"))
+            add("service_tokens_per_second", "Generation tokens per second", L, sv.get("tps"))
+            add("service_prefill_tokens_per_second", "Prompt (prefill) tokens per second", L, sv.get("prefill_tps"))
+            add("service_kv_cache_usage_ratio", "KV cache usage (0-1)", L, sv.get("kv_cache"))
+            add("service_ttft_p50_seconds", "Time to first token, median over the last minute", L, sv.get("ttft_p50"))
+            add("service_ttft_p95_seconds", "Time to first token, 95th percentile over the last minute", L, sv.get("ttft_p95"))
+            add("service_camera_fps", "Frames per second across all cameras (Frigate)", L, sv.get("fps"))
+            add("service_cameras", "Cameras (Frigate)", L, sv.get("cameras"))
+            if isinstance(sv.get("loaded"), list):
+                add("service_models_loaded", "Models currently loaded (Ollama)", L, len(sv["loaded"]))
+            tps_all += fnum(sv.get("tps")) or 0.0
+        add("energy_watt_hours_total", "GPU energy used since the hub started counting", _lbl(**M), snap.get("energy_wh"), "counter")
+        add("tokens_per_joule", "Generation tokens per joule of GPU energy (tok/s per watt)", _lbl(**M),
+            _efficiency(tps_all, total_w if known_w else None))
+    lines = []
+    for name in order:
+        help_, typ, rows = fams[name]
+        lines.append("# HELP gpuwatch_%s %s" % (name, help_))
+        lines.append("# TYPE gpuwatch_%s %s" % (name, typ))
+        lines.extend("gpuwatch_%s%s %s" % (name, labels, v) for labels, v in rows)
     return ("\n".join(lines) + "\n").encode()
 
 
 def summary_one(target, snap, err):
     if not snap:
         return {"target": target, "status": "offline", "error": err}
-    gpus = snap.get("gpus") or []
-    used = sum(x.get("mem_used") or 0 for x in gpus)
-    tot = sum(x.get("mem_total") or 0 for x in gpus)
-    utils = [x.get("util") for x in gpus if x.get("util") is not None]
-    pows = [x.get("power") for x in gpus if x.get("power") is not None]
-    temps = [x.get("temp") for x in gpus if x.get("temp") is not None]
-    svcs = snap.get("services") or []
+    gpus = _dicts(snap.get("gpus"))
+    nums = lambda key: [v for v in (fnum(x.get(key)) for x in gpus) if v is not None]
+    used, tot = sum(nums("mem_used")), sum(nums("mem_total"))
+    utils, pows, temps = nums("util"), nums("power"), nums("temp")
+    svcs = _dicts(snap.get("services"))
     first = svcs[0] if svcs else {}
+    models = first.get("models") if isinstance(first.get("models"), list) else []
+    ssum = lambda key: sum(fnum(x.get(key)) or 0 for x in svcs)
+    ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
+    hm, hmt = fnum(ho.get("mem_used")), fnum(ho.get("mem_total"))
+    tps = round(ssum("tps"), 1)
+    wh = fnum(snap.get("energy_wh"))
     return {
         "target": target, "name": snap.get("hostname"), "status": "online", "gpus": len(gpus),
         "gpu_util": round(sum(utils) / len(utils)) if utils else None,
@@ -1559,9 +2079,12 @@ def summary_one(target, snap, err):
         "mem_used_gb": round(used / GiB, 1), "mem_total_gb": round(tot / GiB, 1),
         "mem_free_gb": round(max(0, tot - used) / GiB, 1), "mem_percent": round(100.0 * used / tot) if tot else None,
         "power_w": round(sum(pows)) if pows else None, "temp_max_c": round(max(temps)) if temps else None,
-        "service": first.get("name"), "model": (first.get("models") or [None])[0],
-        "running": sum(s.get("running") or 0 for s in svcs), "queued": sum(s.get("queued") or 0 for s in svcs),
-        "tps": round(sum(s.get("tps") or 0 for s in svcs), 1),
+        "energy_kwh": round(wh / 1000.0, 3) if wh is not None else None,
+        "cpu_percent": round(fnum(ho.get("cpu"))) if fnum(ho.get("cpu")) is not None else None,
+        "ram_percent": round(100.0 * hm / hmt) if hm is not None and hmt else None,
+        "service": first.get("name"), "model": (models or [None])[0],
+        "running": ssum("running"), "queued": ssum("queued"),
+        "tps": tps, "tps_per_watt": _efficiency(tps, sum(pows) if pows else None),
     }
 
 
@@ -1570,17 +2093,21 @@ def summary_all(snaps):
     on = [x for x in each if x["status"] == "online"]
     used = sum(x["mem_used_gb"] for x in on)
     tot = sum(x["mem_total_gb"] for x in on)
+    power = sum(x["power_w"] or 0 for x in on)
+    tps = round(sum(x["tps"] for x in on), 1)
     return {"machines": len(each), "online": len(on), "gpus": sum(x["gpus"] for x in on),
             "mem_used_gb": round(used, 1), "mem_total_gb": round(tot, 1), "mem_free_gb": round(tot - used, 1),
-            "power_w": sum(x["power_w"] or 0 for x in on), "running": sum(x["running"] for x in on),
-            "queued": sum(x["queued"] for x in on), "tps": round(sum(x["tps"] for x in on), 1)}
+            "power_w": power, "energy_kwh": round(sum(x["energy_kwh"] or 0 for x in on), 3),
+            "running": sum(x["running"] for x in on), "queued": sum(x["queued"] for x in on),
+            "tps": tps, "tps_per_watt": _efficiency(tps, power)}
 
 
 # ----------------------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
-    agent = None
+    hub = None
     server_version = "gpuwatch/" + VERSION
+    timeout = 20            # seconds a client may take to send its request: a slow one can't hold a thread
 
     def log_message(self, *a):
         pass
@@ -1607,9 +2134,6 @@ class Handler(BaseHTTPRequestHandler):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        # agent mode (legacy, LAN only) lets other agents' pages read its stats; the hub allows no cross-origin use
-        if not isinstance(self.agent, Hub) and self.command == "GET" and self._path() in ("/stats", "/history"):
-            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -1642,8 +2166,7 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
-        a = self.agent
-        return not isinstance(a, Hub) or a.auth.valid(self._cookie())
+        return self.hub.auth.valid(self._cookie())
 
     def _same_origin(self):
         origin = self.headers.get("Origin")
@@ -1652,23 +2175,29 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
         return urllib.parse.urlsplit(origin).netloc == host
 
+    def _json_body(self, limit=65536):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(min(max(n, 0), limit)) or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError("expected a JSON object")
+        return body
+
     def do_OPTIONS(self):
         self._send(405, {"error": "method not allowed"})
 
     def do_GET(self):
         path = self._path()
-        a = self.agent
-        hub = isinstance(a, Hub)
+        a = self.hub
         if path == "/healthz":
             self._send(200, {"ok": True})
             return
-        if hub and path == "/login":
+        if path == "/login":
             err = '<div class="e">Wrong password</div>' if "e=1" in self.path else ""
             self._send(200, LOGIN_PAGE.replace("{{ERR}}", err).encode(), "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
         if path == "/metrics" or path.startswith("/api/summary"):
-            if hub and not (a.auth.token_ok(self.headers.get("Authorization", "")) or self._authed()):
+            if not (a.auth.token_ok(self.headers.get("Authorization", "")) or self._authed()):
                 self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
                 return
         elif not self._authed():
@@ -1683,15 +2212,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
                 self._send(404, {"error": "dashboard.html not found next to gpuwatch.py"})
-        elif path == "/stats":
-            self._send(200, a.snapshot())
-        elif path == "/history":
-            self._send(200, a.history())
         elif path == "/config":
             self._send(200, a.config())
         elif path.startswith("/proxy/"):
             target, _, sub = path[len("/proxy/"):].rpartition("/")
-            if sub not in ("stats", "history"):
+            if sub not in ("stats", "history", "long"):
                 self._send(404, {"error": "unknown endpoint"})
                 return
             self._send(*a.proxy(target, sub))
@@ -1702,21 +2227,18 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/summary/"):
             want = path[len("/api/summary/"):]
             for t, snap, err in a.snapshots():
-                if t == want or norm_target(want) == t or ((snap or {}).get("hostname") or "").lower() == want.lower():
+                if t == want or norm_target(want) == t or str((snap or {}).get("hostname") or "").lower() == want.lower():
                     self._send(200, summary_one(t, snap, err))
                     return
             self._send(404, {"error": "unknown machine"})
-        elif path == "/healthz":
-            self._send(200, {"ok": True})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
         path = self._path()
-        a = self.agent
-        hub = isinstance(a, Hub)
-        if hub and path == "/login":
-            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        a = self.hub
+        if path == "/login":
+            n = min(max(int(self.headers.get("Content-Length") or 0), 0), 4096)
             form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
             if not self._same_origin():
                 self._send(403, {"error": "bad origin"})
@@ -1729,25 +2251,27 @@ class Handler(BaseHTTPRequestHandler):
                 tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() else "")
             self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
             return
-        if hub and path == "/logout":
+        if path == "/logout":
             if self.headers.get("X-Gpuwatch") == "1" and self._same_origin():
                 a.auth.logout(self._cookie())
             self._send(200, {"ok": True},
                        headers={"Set-Cookie": "gw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
-        if path != "/config":
+        if path not in ("/config", "/hostkey"):
             self._send(404, {"error": "not found"})
-            return
-        if not hub and not getattr(a.args, "allow_config", False):
-            self._send(403, {"error": "editing the host list is disabled in agent mode (start with --allow-config)"})
             return
         # changes need: a valid session, our custom header (forces CORS preflight, which we never allow) and same origin
         if not self._authed() or self.headers.get("X-Gpuwatch") != "1" or not self._same_origin():
             self._send(403, {"error": "forbidden"})
             return
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            body = self._json_body()
+            if path == "/hostkey":
+                if not a.forget_host_key(body.get("target")):
+                    self._send(404, {"error": "unknown machine"})
+                    return
+                self._send(200, {"ok": True})
+                return
             hosts = body.get("hosts")
             pins = body.get("pins")
             if not isinstance(hosts, list):
@@ -1757,23 +2281,21 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(400, {"error": str(e)})
             return
-        if isinstance(self.agent, Hub) and pins is not None:
+        if pins is not None:
             # a pin sent without a key keeps the key already saved for that URL
             for t, lst in pins.items():
-                old = {x["url"]: x.get("key", "") for x in self.agent.pins.get(norm_target(t), [])}
+                old = {x["url"]: x.get("key", "") for x in a.pins.get(norm_target(str(t)), [])}
                 for x in lst if isinstance(lst, list) else []:
                     if isinstance(x, dict) and not x.get("key"):
                         x["key"] = old.get(x.get("url"), "")
-            self.agent.save_hosts(hosts, pins)
-        else:
-            self.agent.save_hosts(hosts)
-        self._send(200, self.agent.config())
+        a.save_hosts(hosts, pins)
+        self._send(200, a.config())
 
 
 def stream(args):
     """Remote side of hub mode: print one JSON snapshot per line until the pipe closes."""
     demo = args.demo or os.environ.get("GPUWATCH_DEMO")
-    source = Demo(demo) if demo else detect()
+    source = Demo(demo) if demo else detect(args.interval)
     name = args.name or os.environ.get("GPUWATCH_NAME") or socket.gethostname().split(".")[0]
     try:
         pins = json.loads(PINS_JSON)
@@ -1796,39 +2318,48 @@ def stream(args):
             sys.stdout.write(json.dumps(snap) + "\n")
             sys.stdout.flush()
         except (BrokenPipeError, OSError):
+            if hasattr(source, "close"):
+                source.close()          # stop the looping nvidia-smi processes with us
             os._exit(0)
         time.sleep(max(0.05, args.interval - (time.time() - t0)))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="gpuwatch agent / hub")
+    ap = argparse.ArgumentParser(description="gpuwatch hub (and, over SSH, its collector)")
+    ap.add_argument("--hub", action="store_true", help="run the web server: collect from machines over SSH")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
-    ap.add_argument("--hosts", default="", help="comma list the dashboard shows (first run)")
+    ap.add_argument("--hosts", default="", help="comma list of machines to start with (first run only)")
     ap.add_argument("--name", default="", help="display name (default: hostname)")
-    ap.add_argument("--state-dir", default="", help="where hosts.json (and the hub's SSH key) live")
-    ap.add_argument("--hub", action="store_true", help="agentless hub: collect from hosts over SSH")
-    ap.add_argument("--ssh-user", default="", help="hub: default SSH user (or GPUWATCH_SSH_USER)")
-    ap.add_argument("--allow-config", action="store_true", help="agent mode: allow editing the host list from the page")
+    ap.add_argument("--state-dir", default="", help="where the hub keeps its SSH key, machine list and history")
+    ap.add_argument("--ssh-user", default="", help="default SSH user (or GPUWATCH_SSH_USER)")
     ap.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--demo", choices=["nvidia4", "nvidia1", "apple", "applemax", "invoke", "nas"],
-                    help="serve fake data for testing")
+                    help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.stream:
         stream(args)
         return
+    if not args.hub:
+        ap.error("run with --hub (the web server). The unauthenticated agent mode of 1.x was removed in 2.0; "
+                 "machines are collected over SSH instead, see the README.")
 
-    Handler.agent = Hub(args) if args.hub else Agent(args)
+    hub = Handler.hub = Hub(args)
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
-    kind = "hub" if args.hub else type(Handler.agent.source).__name__
-    print("gpuwatch %s (%s) on http://%s:%d" % (VERSION, kind, args.bind, args.port), flush=True)
+    print("gpuwatch %s (hub) on http://%s:%d" % (VERSION, args.bind, args.port), flush=True)
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)       # docker stop: save the history before leaving
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        hub.save_state()
 
 
 if __name__ == "__main__":
