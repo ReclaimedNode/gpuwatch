@@ -533,6 +533,9 @@ class HubHttp(unittest.TestCase):
         self.assertNotIn("Access-Control-Allow-Origin", h)
         st, h, body = self.req("GET", "/", headers={"Cookie": self.cookie})
         self.assertEqual(st, 200)
+        self.assertIn(b'id="ver"', body)                         # where the page shows the version from /config
+        self.assertEqual(self.get("/config")[1]["version"], gw.VERSION)
+        self.assertNotIn(gw.VERSION.encode(), self.req("GET", "/login")[2])    # not shown before signing in
         self.assertNotIn("'unsafe-inline'; style", h["Content-Security-Policy"].split("script-src")[1].split(";")[0])
 
     def test_api_token_is_read_only(self):
