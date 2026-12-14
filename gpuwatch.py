@@ -10,6 +10,7 @@ This one file is both halves:
       NVIDIA (Linux):        nvidia-smi
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), powermetrics (clock/power, root only)
+      CPU (any machine):     /proc/stat, /proc/cpuinfo, /sys cpufreq and hwmon on Linux; top and sysctl on macOS
 
 Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API token)
   /                              dashboard (dashboard.html next to this file)
@@ -49,7 +50,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.0.2"
+VERSION = "2.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -198,32 +199,162 @@ class LineStream:
 
 # ----------------------------------------------------------------------------- Linux host
 
+def parse_proc_stat(text):
+    """`/proc/stat` -> {"cpu": (total, idle), "cpu0": (...), ...} (jiffies since boot)."""
+    out = {}
+    for line in text.splitlines():
+        if not line.startswith("cpu"):
+            continue
+        p = line.split()
+        try:
+            vals = [int(x) for x in p[1:]]
+        except ValueError:
+            continue
+        if len(vals) < 4:
+            continue
+        # user nice system idle iowait irq softirq steal (guest time is already counted in user/nice)
+        out[p[0]] = (sum(vals[:8]), vals[3] + (vals[4] if len(vals) > 4 else 0))
+    return out
+
+
+def busy_pct(prev, cur):
+    """Percent busy between two (total, idle) readings, or None."""
+    if not prev or not cur:
+        return None
+    dt, di = cur[0] - prev[0], cur[1] - prev[1]
+    if dt <= 0:
+        return None
+    return max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+
+
+def parse_cpuinfo(text):
+    """`/proc/cpuinfo` -> (model name or None, physical cores or None)."""
+    model, cores, phys, core = None, set(), None, None
+    for line in text.splitlines() + [""]:
+        if not line.strip():
+            if phys is not None or core is not None:
+                cores.add((phys, core))
+            phys, core = None, None
+            continue
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k in ("model name", "Model", "cpu model", "Hardware") and v and not model:
+            model = v
+        elif k == "physical id":
+            phys = v
+        elif k == "core id":
+            core = v
+    return (re.sub(r"\s+", " ", model)[:80] if model else None), (len(cores) or None)
+
+
+# hwmon drivers that report the CPU package (and the sensor label to prefer when there are several)
+CPU_HWMON = {"coretemp": ("Package id",), "k10temp": ("Tdie", "Tctl"), "zenpower": ("Tdie", "Tctl"),
+             "cpu_thermal": (), "cpu-thermal": (), "soc_thermal": (), "soc-thermal": ()}
+CPU_THERMAL_ZONES = ("x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc-thermal", "soc_thermal", "cpu")
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def find_cpu_temp_files(sysfs="/sys"):
+    """The sysfs files (millidegrees C) that give the CPU temperature, readable by any user. [] if none."""
+    found = []
+    base = os.path.join(sysfs, "class", "hwmon")
+    try:
+        hwmons = sorted(os.listdir(base))
+    except OSError:
+        hwmons = []
+    for h in hwmons:
+        d = os.path.join(base, h)
+        name = _read(os.path.join(d, "name"))
+        if name not in CPU_HWMON:
+            continue
+        try:
+            inputs = sorted(f for f in os.listdir(d) if re.match(r"^temp\d+_input$", f))
+        except OSError:
+            continue
+        labels = {f: _read(os.path.join(d, f.replace("_input", "_label"))) for f in inputs}
+        pick = []
+        for want in CPU_HWMON[name]:
+            pick = [f for f in inputs if labels[f].startswith(want)]
+            if pick:
+                break
+        found += [os.path.join(d, f) for f in (pick or inputs[:1])]
+    if found:
+        return found
+    base = os.path.join(sysfs, "class", "thermal")
+    try:
+        zones = sorted(os.listdir(base))
+    except OSError:
+        zones = []
+    for z in zones:
+        if _read(os.path.join(base, z, "type")) in CPU_THERMAL_ZONES:
+            found.append(os.path.join(base, z, "temp"))
+    return found[:4]
+
+
+def load_avg():
+    try:
+        return [round(x, 2) for x in os.getloadavg()]
+    except (OSError, AttributeError):
+        return None
+
+
 class LinuxHost:
-    def __init__(self):
-        self.prev_cpu = None
+    def __init__(self, proc="/proc", sysfs="/sys"):
+        self.proc, self.sysfs = proc, sysfs
+        self.prev_cpu = {}
         self.prev_proc = {}
         self.clk = os.sysconf("SC_CLK_TCK")
+        self.model, self.cores = parse_cpuinfo(_read(os.path.join(proc, "cpuinfo")))
+        self.temp_files = find_cpu_temp_files(sysfs)
+        self.max_clock = None
+        khz = num(_read(os.path.join(sysfs, "devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")))
+        if khz:
+            self.max_clock = round(khz / 1000.0)
 
-    def cpu_pct(self):
+    def cpu_usage(self):
+        """(total %, [per-core %]) since the last call; None and [] on the first call."""
+        cur = parse_proc_stat(_read(os.path.join(self.proc, "stat")))
+        total = busy_pct(self.prev_cpu.get("cpu"), cur.get("cpu"))
+        names = sorted((k for k in cur if k != "cpu"), key=lambda k: int(k[3:]) if k[3:].isdigit() else 1 << 20)
+        per = [busy_pct(self.prev_cpu.get(k), cur[k]) for k in names] if self.prev_cpu else []
+        self.prev_cpu = cur
+        return total, ([None if v is None else round(v, 1) for v in per] if any(v is not None for v in per) else [])
+
+    def clock(self):
+        """Average current clock of all cores in MHz (cpufreq, else /proc/cpuinfo), or None."""
+        base = os.path.join(self.sysfs, "devices/system/cpu")
+        vals = []
         try:
-            with open("/proc/stat") as f:
-                vals = [int(x) for x in f.readline().split()[1:]]
-        except Exception:
-            return None
-        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-        total = sum(vals[:8])
-        pct = None
-        if self.prev_cpu:
-            dt, di = total - self.prev_cpu[0], idle - self.prev_cpu[1]
-            if dt > 0:
-                pct = 100.0 * (dt - di) / dt
-        self.prev_cpu = (total, idle)
-        return pct
+            cpus = [c for c in os.listdir(base) if re.match(r"^cpu\d+$", c)]
+        except OSError:
+            cpus = []
+        for c in cpus[:1024]:
+            v = num(_read(os.path.join(base, c, "cpufreq/scaling_cur_freq")))
+            if v:
+                vals.append(v / 1000.0)
+        if not vals:
+            for line in _read(os.path.join(self.proc, "cpuinfo")).splitlines():
+                if line.startswith("cpu MHz"):
+                    v = num(line.partition(":")[2])
+                    if v:
+                        vals.append(v)
+        return round(sum(vals) / len(vals)) if vals else None
+
+    def temp(self):
+        vals = [v / 1000.0 for v in (num(_read(f)) for f in self.temp_files) if v is not None and v > 0]
+        return round(max(vals), 1) if vals else None
 
     def mem(self):
         info = {}
         try:
-            with open("/proc/meminfo") as f:
+            with open(os.path.join(self.proc, "meminfo")) as f:
                 for line in f:
                     k, v = line.split(":", 1)
                     info[k] = int(v.split()[0]) * 1024
@@ -270,9 +401,14 @@ class LinuxHost:
             if pid not in keep:
                 del self.prev_proc[pid]
 
-    def host_stats(self):
+    def sample(self):
+        """(host, cpu): the host block every snapshot has had, and the CPU details next to it."""
+        util, per = self.cpu_usage()
         used, total = self.mem()
-        return {"cpu": self.cpu_pct(), "mem_used": used, "mem_total": total}
+        cpu = {"model": self.model, "cores": self.cores, "threads": len(per) or os.cpu_count(),
+               "util": None if util is None else round(util, 1), "per_core": per,
+               "clock": self.clock(), "clock_max": self.max_clock, "temp": self.temp(), "load": load_avg()}
+        return {"cpu": cpu["util"], "mem_used": used, "mem_total": total}, cpu
 
 
 # ----------------------------------------------------------------------------- NVIDIA
@@ -413,7 +549,8 @@ class Nvidia:
                               gpu_mem=used * MiB if used is not None else None))
         self.host.prune(seen)
         procs.sort(key=lambda x: (x["dev"] if x["dev"] is not None else 99, -(x["gpu_mem"] or 0)))
-        return {"kind": "nvidia", "host": self.host.host_stats(), "gpus": gpus, "procs": procs}
+        host, cpu = self.host.sample()
+        return {"kind": "nvidia", "host": host, "cpu": cpu, "gpus": gpus, "procs": procs}
 
 
 # ----------------------------------------------------------------------------- Apple Silicon
@@ -423,6 +560,10 @@ class Apple:
         self.nprocs = nprocs
         self.memsize = int(num(run(["sysctl", "-n", "hw.memsize"])) or 0)
         self.chip = run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or "Apple Silicon"
+        sc = lambda k: int(num(run(["sysctl", "-n", k])) or 0) or None
+        # performance and efficiency cores (hw.perflevel0 / 1); clock and temperature would need root, so none
+        self.cpu_static = {"model": self.chip, "cores": sc("hw.physicalcpu"), "threads": sc("hw.logicalcpu"),
+                           "p_cores": sc("hw.perflevel0.physicalcpu"), "e_cores": sc("hw.perflevel1.physicalcpu")}
         self.lock = threading.Lock()
         self.pm = {}
         self.top = {"procs": [], "cpu": None, "mem_used": None}
@@ -531,7 +672,9 @@ class Apple:
             "bus": ("%d-core GPU" % int(cores.group(1))) if cores else "Unified memory",
         }
         host = {"cpu": top["cpu"], "mem_used": top["mem_used"], "mem_total": self.memsize}
-        return {"kind": "apple", "host": host, "gpus": [gpu], "procs": top["procs"],
+        cpu = dict(self.cpu_static, util=None if top["cpu"] is None else round(min(100.0, top["cpu"]), 1),
+                   per_core=[], clock=None, clock_max=None, temp=None, load=load_avg())
+        return {"kind": "apple", "host": host, "cpu": cpu, "gpus": [gpu], "procs": top["procs"],
                 "power_metrics": bool(pm)}
 
 
@@ -542,8 +685,13 @@ class HostOnly:
         self.host = LinuxHost() if sys.platform.startswith("linux") else None
 
     def collect(self):
-        h = self.host.host_stats() if self.host else {"cpu": None, "mem_used": None, "mem_total": None}
-        return {"kind": "none", "host": h, "gpus": [], "procs": []}
+        if self.host:
+            h, cpu = self.host.sample()
+        else:
+            h = {"cpu": None, "mem_used": None, "mem_total": None}
+            cpu = {"model": None, "cores": None, "threads": os.cpu_count(), "util": None, "per_core": [],
+                   "clock": None, "clock_max": None, "temp": None, "load": load_avg()}
+        return {"kind": "none", "host": h, "cpu": cpu, "gpus": [], "procs": []}
 
 
 # ----------------------------------------------------------------------------- demo data
@@ -551,11 +699,37 @@ class HostOnly:
 class Demo:
     """Fake data for trying the dashboard without hardware: --demo nvidia4 | apple"""
 
+    # per mode: CPU model, physical cores, threads, base clock, max clock, idle temperature (None: not readable)
+    CPUS = {"nvidia1": ("AMD EPYC 7302P 16-Core Processor", 16, 32, 2950, 3300, 41),
+            "applemax": ("Apple M5 Max", 16, 16, None, None, None),
+            "nas": ("Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz", 8, 16, 3200, 5100, 38),
+            "invoke": ("AMD Ryzen 9 7950X 16-Core Processor", 16, 32, 4500, 5881, 45),
+            "apple": ("Apple M5 Ultra", 32, 32, None, None, None)}
+
     def __init__(self, mode):
         self.mode = mode
         self.t0 = time.time()
 
     def collect(self):
+        snap = self._collect()
+        t = time.time() - self.t0
+        model, cores, threads, clk, clk_max, temp = self.CPUS.get(
+            self.mode, ("AMD EPYC 7543 32-Core Processor", 32, 64, 2800, 3700, 44))
+        util = fnum(snap["host"].get("cpu")) or 0.0
+        per = [round(max(0.0, min(100.0, util + 18 * math.sin(t / 3 + i * 1.3) + random.uniform(-4, 4)
+                                   + (55 if i == int(t / 8) % threads else 0))), 1) for i in range(threads)]
+        apple = snap["kind"] == "apple"
+        snap["cpu"] = {"model": model, "cores": cores, "threads": threads,
+                       "p_cores": (cores * 3 // 4) if apple else None, "e_cores": (cores // 4) if apple else None,
+                       "util": round(sum(per) / len(per), 1), "per_core": [] if apple else per,
+                       "clock": None if apple else round(clk + (clk_max - clk) * min(1.0, util / 40)),
+                       "clock_max": None if apple else clk_max,
+                       "temp": None if apple else round(temp + util * 0.6 + random.uniform(-1, 1), 1),
+                       "load": [round(threads * util / 100 * f, 2) for f in (1.0, 0.92, 0.85)]}
+        snap["host"]["cpu"] = snap["cpu"]["util"]
+        return snap
+
+    def _collect(self):
         t = time.time() - self.t0
         if self.mode == "nvidia1":
             util = max(0, min(100, 35 + 30 * math.sin(t / 7) + random.uniform(-6, 6)))
@@ -1196,10 +1370,21 @@ def record_hist(hist, gpus, ts):
             d.popleft()
 
 
+def record_cpu(hist, cpu, ts):
+    """The CPU's line in the short history: (time, util %, temperature C), under the key "cpu"."""
+    if not isinstance(cpu, dict):
+        return
+    d = hist.setdefault("cpu", deque())
+    d.append((ts, fnum(cpu.get("util")), fnum(cpu.get("temp"))))
+    while d and ts - d[0][0] > HISTORY_SECONDS:
+        d.popleft()
+
+
 def hist_json(hist):
     now = time.time()
-    return {"now": now, "gpus": {str(k): [[round(now - t, 2), u, m] for t, u, m in v]
-                                 for k, v in hist.items()}}
+    age = lambda v: [[round(now - p[0], 2)] + list(p[1:]) for p in v]
+    return {"now": now, "gpus": {str(k): age(v) for k, v in hist.items() if isinstance(k, int)},
+            "cpu": age(hist.get("cpu") or [])}
 
 
 class LongHist:
@@ -1207,10 +1392,11 @@ class LongHist:
 
     Per GPU: [time, util %, memory %, power W, temperature C (the minute's maximum)].
     Per machine: [time, GPU power W (all GPUs), tok/s (all model servers)].
+    CPU: [time, util %, temperature C (the minute's maximum)].
     """
 
     def __init__(self, saved=None):
-        self.gpus, self.node = {}, deque()
+        self.gpus, self.node, self.cpu = {}, deque(), deque()
         self.bucket, self.acc = None, None
         saved = saved if isinstance(saved, dict) else {}
         ok = lambda p, n: isinstance(p, list) and len(p) == n and fnum(p[0]) is not None
@@ -1220,6 +1406,8 @@ class LongHist:
                 self.gpus[str(k)] = deque(p for p in pts if ok(p, 5))
         nd = saved.get("node")
         self.node = deque(p for p in (nd if isinstance(nd, list) else []) if ok(p, 3))
+        cp = saved.get("cpu")
+        self.cpu = deque(p for p in (cp if isinstance(cp, list) else []) if ok(p, 3))
         self._trim(time.time())
 
     @staticmethod
@@ -1229,7 +1417,7 @@ class LongHist:
             x[0] += v
             x[1] += 1
 
-    def add(self, ts, gpus, tps):
+    def add(self, ts, gpus, tps, cpu=None):
         b = int(ts // LONG_STEP)
         if self.bucket is not None and b != self.bucket:
             self._flush()
@@ -1253,6 +1441,12 @@ class LongHist:
                 total, known = total + p, True
         self._acc(self.acc["n"], "p", total if known else None)
         self._acc(self.acc["n"], "s", tps)
+        if isinstance(cpu, dict):
+            c = self.acc.setdefault("c", {})
+            self._acc(c, "u", fnum(cpu.get("util")))
+            t = fnum(cpu.get("temp"))
+            if t is not None:
+                c["t"] = max(c.get("t", t), t)
 
     def _flush(self):
         if self.acc is None or self.bucket is None:
@@ -1264,23 +1458,27 @@ class LongHist:
                 [ts, avg(a, "u"), avg(a, "m"), avg(a, "p"), round(a["t"], 1) if "t" in a else None])
         n = self.acc["n"]
         self.node.append([ts, avg(n, "p"), avg(n, "s")])
+        c = self.acc.get("c")
+        if c:
+            self.cpu.append([ts, avg(c, "u"), round(c["t"], 1) if "t" in c else None])
         self.acc = None
         self._trim(ts)
 
     def _trim(self, now):
-        for d in list(self.gpus.values()) + [self.node]:
+        for d in list(self.gpus.values()) + [self.node, self.cpu]:
             while d and now - d[0][0] > LONG_KEEP:
                 d.popleft()
         for k in [k for k, d in self.gpus.items() if not d]:
             del self.gpus[k]
 
     def dump(self):
-        return {"gpus": {k: list(v) for k, v in self.gpus.items()}, "node": list(self.node)}
+        return {"gpus": {k: list(v) for k, v in self.gpus.items()}, "node": list(self.node), "cpu": list(self.cpu)}
 
     def to_json(self):
         now = time.time()
         age = lambda pts: [[max(0, round(now - p[0]))] + list(p[1:]) for p in pts]
-        return {"step": LONG_STEP, "gpus": {k: age(v) for k, v in self.gpus.items()}, "node": age(self.node)}
+        return {"step": LONG_STEP, "gpus": {k: age(v) for k, v in self.gpus.items()}, "node": age(self.node),
+                "cpu": age(self.cpu)}
 
 
 _USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
@@ -1411,8 +1609,10 @@ class Remote:
                 self.energy_wh += sum(pows) * min(now - self.last_ts, 5.0) / 3600.0
             self.last_ts = now
             self.snap, self.err = snap, None
+            cpu = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else None
             record_hist(self.hist, gpus, now)
-            self.long.add(now, gpus, sum(tpss) if tpss else None)
+            record_cpu(self.hist, cpu, now)
+            self.long.add(now, gpus, sum(tpss) if tpss else None, cpu)
 
     def stalled(self):
         """The session is up but the collector stopped sending (hung nvidia-smi, frozen machine...)."""
@@ -1732,6 +1932,8 @@ HA_SENSORS = [
     ("running", "Requests running", None, None, "measurement", "mdi:play-circle-outline"),
     ("queued", "Requests queued", None, None, "measurement", "mdi:tray-full"),
     ("cpu_percent", "CPU", "%", None, "measurement", "mdi:cpu-64-bit"),
+    ("cpu_temp_c", "CPU temperature", "°C", "temperature", "measurement", None),
+    ("load_1m", "CPU load (1 min)", None, None, "measurement", "mdi:gauge"),
     ("ram_percent", "RAM", "%", None, "measurement", "mdi:memory"),
     ("model", "Model", None, None, None, "mdi:brain"),
 ]
@@ -2093,6 +2295,17 @@ def prometheus(snaps):
         add("host_cpu_percent", "Host CPU", _lbl(**M), ho.get("cpu"))
         add("host_memory_used_bytes", "Host RAM used", _lbl(**M), ho.get("mem_used"))
         add("host_memory_total_bytes", "Host RAM total", _lbl(**M), ho.get("mem_total"))
+        cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
+        add("host_cpu_temperature_celsius", "CPU package temperature (Linux)", _lbl(**M), cp.get("temp"))
+        add("host_cpu_clock_mhz", "Average CPU clock across cores (Linux)", _lbl(**M), cp.get("clock"))
+        add("host_cpu_threads", "Logical CPUs", _lbl(**M), cp.get("threads"))
+        load = cp.get("load") if isinstance(cp.get("load"), list) else []
+        for name, i in (("host_load1", 0), ("host_load5", 1), ("host_load15", 2)):
+            add(name, "Load average over %s minute%s" % (("1", "5", "15")[i], "" if i == 0 else "s"), _lbl(**M),
+                load[i] if len(load) > i else None)
+        per = cp.get("per_core") if isinstance(cp.get("per_core"), list) else []
+        for i, v in enumerate(per[:1024]):
+            add("host_cpu_core_utilization_percent", "Utilization of one logical CPU (Linux)", _lbl(core=i, **M), v)
         tps_all = 0.0
         for sv in _dicts(snap.get("services")):
             models = sv.get("models") if isinstance(sv.get("models"), list) else []
@@ -2134,6 +2347,9 @@ def summary_one(target, snap, err):
     ssum = lambda key: sum(fnum(x.get(key)) or 0 for x in svcs)
     ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
     hm, hmt = fnum(ho.get("mem_used")), fnum(ho.get("mem_total"))
+    cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
+    load = cp.get("load") if isinstance(cp.get("load"), list) and cp.get("load") else [None]
+    rnd = lambda v, n=0: (round(v, n) if n else round(v)) if v is not None else None
     tps = round(ssum("tps"), 1)
     wh = fnum(snap.get("energy_wh"))
     return {
@@ -2146,6 +2362,8 @@ def summary_one(target, snap, err):
         "energy_kwh": round(wh / 1000.0, 3) if wh is not None else None,
         "cpu_percent": round(fnum(ho.get("cpu"))) if fnum(ho.get("cpu")) is not None else None,
         "ram_percent": round(100.0 * hm / hmt) if hm is not None and hmt else None,
+        "cpu_temp_c": rnd(fnum(cp.get("temp"))), "cpu_clock_mhz": rnd(fnum(cp.get("clock"))),
+        "load_1m": rnd(fnum(load[0]), 2),
         "service": first.get("name"), "model": (models or [None])[0],
         "running": ssum("running"), "queued": ssum("queued"),
         "tps": tps, "tps_per_watt": _efficiency(tps, sum(pows) if pows else None),

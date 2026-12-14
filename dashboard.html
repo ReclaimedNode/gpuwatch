@@ -75,7 +75,8 @@
   .segs{display:flex;gap:3px;margin-top:3px}
   .track{flex:1;height:10px;background:#232a33;border-radius:3px;overflow:hidden;position:relative}
   .fill{height:100%;border-radius:3px;transition:width .4s ease}
-  .gpu .fill{background:var(--cyan)} .mem .fill{background:var(--green)}
+  .gpu .fill,.cpu .fill{background:var(--cyan)} .mem .fill{background:var(--green)}
+  .mt.cpu .ml + .ml{margin-top:2px} .mt.cpu .ml .rx{white-space:nowrap}
   .mem .fill.hi{background:#5bbf6a}
   .kv{font-size:12px;line-height:1.5;white-space:nowrap}
   .kv .k{color:var(--dim);display:inline-block;width:4.5ch}
@@ -92,13 +93,14 @@
   .hh .err{display:none;grid-column:3 / span 5;color:var(--red);font-size:12px;white-space:normal}
   .host.nodata .hh .err{display:block}
   .host.nodata .hh .mt,.host.nodata .hh .kv,.host.nodata .hh .badge-c{display:none}
-  .host.nogpu .hh .mt,.host.nogpu .hh .pw{visibility:hidden}
+  .host.nogpu .hh .mt.gpu,.host.nogpu .hh .mt.mem,.host.nogpu .hh .pw{visibility:hidden}
   @media (max-width:1250px){
     .hh{grid-template-columns:30px 1fr 1fr 54px}
     .hh .badge-c{grid-column:2 / span 2} .hh .mt,.hh .kv,.hh .st,.hh .err{grid-column:2 / span 2}
     .hh .acts{grid-row:1;grid-column:4}
   }
   .devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(600px,1fr));gap:10px 28px}
+  .dev.cpudev{grid-column:1 / -1}
   .dev{white-space:pre;overflow:visible}
   .note{color:var(--dim);margin-top:6px;white-space:pre-wrap}
   .eff{color:var(--dim);margin-top:8px} .eff b{color:var(--fg);font-weight:normal} .eff:empty{display:none}
@@ -182,6 +184,10 @@
   .gt .mv{font-size:15px;font-weight:600;color:#1d2230}
   .gtot{margin-top:12px;padding:0 4px}
   .gtot .prow{margin-top:8px}
+  .gt.ct{grid-template-columns:auto 1fr;background:transparent;padding:0}
+  .cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(7px,1fr));gap:2px;margin-top:8px}
+  .cores i{display:block;height:22px;background:#e7e9f1;border-radius:2px;position:relative;overflow:hidden}
+  .cores i b{position:absolute;left:0;right:0;bottom:0;background:#7c83e8;border-radius:2px}
   .whist{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
   .whist .chart{flex:1 1 240px;min-width:220px;height:150px;background:#fff;border-radius:14px;padding:6px}
   .whist .chart[hidden]{display:none}
@@ -320,6 +326,12 @@
     const o = {kind: strOr(j.kind, 20), hostname: strOr(j.hostname, 80), error: strOr(j.error, 300), power_metrics: !!j.power_metrics,
                energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
                host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total)}};
+    const c = (j.cpu && typeof j.cpu === 'object') ? j.cpu : null;
+    o.cpu = c && {model: strOr(c.model, 80), cores: intOr(c.cores, null), threads: intOr(c.threads, null),
+      p_cores: intOr(c.p_cores, null), e_cores: intOr(c.e_cores, null),
+      util: numOr(c.util) == null ? numOr(h.cpu) : numOr(c.util), clock: numOr(c.clock), clock_max: numOr(c.clock_max),
+      temp: numOr(c.temp), per_core: (Array.isArray(c.per_core) ? c.per_core : []).slice(0, 1024).map(numOr),
+      load: (Array.isArray(c.load) ? c.load : []).slice(0, 3).map(numOr)};
     o.gpus = (Array.isArray(j.gpus) ? j.gpus : []).slice(0, 16).map((g, i) => {
       g = g || {};
       const r = {index: intOr(g.index, i), name: strOr(g.name, 80), bus: g.bus == null ? null : strOr(g.bus, 40),
@@ -449,7 +461,7 @@
             <div class="mt gpu"><div class="ml"><span>GPU</span><b class="gv">—</b></div><div class="segs"><div class="track"><div class="fill" style="width:0"></div></div></div></div>
             <div class="mt mem"><div class="ml"><span class="mlab">GPU MEM</span><b class="mv">—</b></div><div class="segs"><div class="track"><div class="fill" style="width:0"></div></div></div><div class="ml"><span></span><span class="mf"></span></div></div>
             <div class="kv pw"></div>
-            <div class="kv sy"></div>
+            <div class="mt cpu"><div class="ml"><span>CPU <span class="tx"></span></span><b class="cv">—</b></div><div class="segs"><div class="track"><div class="fill" style="width:0"></div></div></div><div class="ml"><span class="rx"></span></div></div>
             <div class="err"></div>
             <div class="st d">connecting…</div>
             <span class="acts"><span class="op" title="open in a window">⧉</span><span class="rm" title="remove this machine">✕</span></span>
@@ -465,7 +477,7 @@
         const q = sel => sec.querySelector(sel);
         e = { sec, hh: q('.hh'), hn: q('.hn'), addr: q('.addr'), st: q('.st'), badge: q('.badge-c'),
               gv: q('.gpu .gv'), gsegs: q('.gpu .segs'), mv: q('.mem .mv'), mfill: q('.mem .fill'), mf: q('.mem .mf'),
-              mlab: q('.mem .mlab'), pw: q('.pw'), sy: q('.sy'), err: q('.hh .err'), svcs: q('.hh .svcs'),
+              mlab: q('.mem .mlab'), pw: q('.pw'), cv: q('.cpu .cv'), cfill: q('.cpu .fill'), rx: q('.cpu .rx'), tx: q('.cpu .tx'), err: q('.hh .err'), svcs: q('.hh .svcs'),
               devs: q('.devs'), eff: q('.eff'), note: q('.note'), charts: q('.charts'), tbody: q('tbody'), canv: {},
               fix: q('.hh .fix') };
         e.fix.onclick = ev => ev.stopPropagation();
@@ -531,6 +543,41 @@
     return out.join('\n');
   }
 
+  // nvtop/htop-style CPU block: model, clock / temperature / load, a total bar like the GPU one, then one bar per core
+  function cpuLines(c, ho, chars){
+    const mhz = v => v == null ? 'N/A' : Math.round(v) + 'MHz';
+    const cnt = c.p_cores != null && c.e_cores != null ? `${c.p_cores}P + ${c.e_cores}E cores`
+      : c.cores && c.threads && c.cores !== c.threads ? `${c.cores} cores / ${c.threads} threads`
+      : (c.threads || c.cores) ? `${c.threads || c.cores} cores` : '';
+    const L1 = `<span class="c">CPU</span> [${esc(c.model || 'unknown CPU')}]` + (cnt ? ` <span class="m">${esc(cnt)}</span>` : '');
+    const temp = c.temp == null ? 'N/A' : `<span class="${c.temp >= 90 ? 'r' : c.temp >= 80 ? 'y' : 'g'}">${Math.round(c.temp)}°C</span>`;
+    const ld = c.load.filter(v => v != null);
+    const L2 = `<span class="c">CLK</span> ${pad(mhz(c.clock) + (c.clock_max ? ' / ' + mhz(c.clock_max) : ''), 17)} ` +
+               `<span class="c">TEMP</span> ${temp}${' '.repeat(Math.max(1, 6 - (c.temp == null ? 3 : String(Math.round(c.temp)).length + 2)))}` +
+               `<span class="c">LOAD</span> ${ld.length ? ld.map(v => v.toFixed(2)).join(' ') : 'N/A'}`;
+    const memFrac = (ho.mem_used != null && ho.mem_total) ? ho.mem_used / ho.mem_total : 0;
+    const L3 = `<span class="c">CPU</span>[${tbar((c.util || 0) / 100, 22, c.util == null ? 'N/A' : Math.round(c.util) + '%', 'g')}] ` +
+               `<span class="c">RAM</span>[${tbar(memFrac, 32, `${gi(ho.mem_used)}/${gi(ho.mem_total)}`, 'g')}]`;
+    const out = [L1, L2, L3];
+    const per = c.per_core, n = per.length;
+    if (n) {
+      // as many 18-character columns as fit across the card (at least 4), so big CPUs take fewer rows
+      const cw = 18, dg = String(n - 1).length, cols = Math.min(n, Math.max(4, Math.floor((chars + 1) / (cw + 1))));
+      const rows = Math.ceil(n / cols);
+      for (let r = 0; r < rows; r++) {
+        const cells = [];
+        for (let k = 0; k < cols; k++) {
+          const i = r + k * rows;            // numbered down each column, like htop
+          if (i >= n) break;
+          const v = per[i], lbl = v == null ? 'N/A' : Math.round(v) + '%';
+          cells.push(`<span class="d">${lpad(i, dg)}</span>[${tbar((v || 0) / 100, cw - dg - 3, lbl)}]`);
+        }
+        out.push(cells.join(' '));
+      }
+    } else if (c.util != null) out.push(`<span class="d">per-core usage is not available on this machine</span>`);
+    return out.join('\n');
+  }
+
   function render(h){
     const e = S.el[h]; if (!e) return;
     const d = S.data[h];
@@ -561,9 +608,10 @@
     if (!S.expanded[h]) return;
 
     const gpus = j.gpus || [];
-    setHTML(e.devs, gpus.length
+    setHTML(e.devs, (gpus.length
       ? gpus.map(g => `<div class="dev">${devLines(g, j.kind)}</div>`).join('')
-      : `<div class="dev d">${j.kind === 'error' ? 'collector error: ' + esc(j.error) : 'No supported GPU found on this machine (host stats only).'}</div>`);
+      : `<div class="dev d">${j.kind === 'error' ? 'collector error: ' + esc(j.error) : 'No supported GPU found on this machine (CPU and RAM only).'}</div>`) +
+      (j.cpu ? `<div class="dev cpudev">${cpuLines(j.cpu, j.host || {}, Math.floor((e.devs.clientWidth || 600) / 7.9))}</div>` : ''));
     const nn = nodeNow(j), eff = fmtEff(nn.tps, nn.power);
     setHTML(e.eff, (j.energy_wh == null && nn.power == null) ? '' :
       `GPU power <b>${nn.power == null ? 'N/A' : Math.round(nn.power) + ' W'}</b>` +
@@ -576,6 +624,7 @@
 
     // charts
     const want = gpus.map(g => String(g.index));
+    if (j.cpu) want.push('cpu');
     if (LONG() && gpus.length) want.push('node');
     if (Object.keys(e.canv).join() !== want.join()) {
       e.charts.innerHTML = ''; e.canv = {};
@@ -585,9 +634,10 @@
         e.charts.appendChild(div); e.canv[k] = cv;
       }
     }
-    const lg = S.long[h] || {gpus: {}, node: []};
+    const lg = S.long[h] || {gpus: {}, node: [], cpu: []};
     for (const k of want) {
       if (k === 'node') drawNode(e.canv[k], lg.node);
+      else if (k === 'cpu') drawCpu(e.canv[k], (S.hist[h] || {}).cpu || [], false, lg.cpu || []);
       else drawChart(e.canv[k], 'GPU' + k, (S.hist[h] || {})[k] || [], false, lg.gpus[k] || []);
     }
 
@@ -802,8 +852,12 @@
     const ho = j.host || {};
     const chips = serviceChips(j);
     if (e.svcs.innerHTML !== chips) e.svcs.innerHTML = chips;
-    e.sy.innerHTML = `<span class="k">CPU</span>${ho.cpu == null ? 'N/A' : Math.round(ho.cpu) + '%'}<br>` +
-                     `<span class="k">RAM</span>${ho.mem_total ? gi1(ho.mem_used) + ' / ' + gi1(ho.mem_total) : 'N/A'}`;
+    // host CPU: a bar like the GPU one, with RAM and the CPU temperature under it
+    const cu = j.cpu ? j.cpu.util : ho.cpu, ct = j.cpu ? j.cpu.temp : null;
+    setText(e.cv, cu == null ? 'N/A' : Math.round(cu) + '%');
+    setW(e.cfill, Math.max(0, Math.min(100, cu || 0)));
+    setText(e.rx, 'RAM ' + (ho.mem_total ? (ho.mem_used == null ? '?' : (ho.mem_used / GiB).toFixed(1)) + ' / ' + gi1(ho.mem_total) : 'N/A'));
+    setHTML(e.tx, ct == null ? '' : `<span class="${ct >= 90 ? 'r' : ct >= 80 ? 'y' : 'g'}">${Math.round(ct)}°C</span>`);
   }
 
   const fmtSpan = s => s === 0 ? '0' : s < 60 ? s + 's'
@@ -863,6 +917,13 @@
     if (lpts.some(p => p[4] != null)) sr.push({name: label + ' temp °C', color: C.t, pts: lpts, idx: 4});
     drawLines(cv, sr, light, true);
   }
+  // the CPU: utilization and temperature (°C on the same 0-100 axis)
+  function drawCpu(cv, pts, light, lpts){
+    const C = palette(light), p = LONG() ? lpts : pts;
+    const sr = [{name: 'CPU %', color: C.u, pts: p, idx: 1}];
+    if (p.some(x => x[2] != null)) sr.push({name: 'CPU temp °C', color: C.t, pts: p, idx: 2});
+    drawLines(cv, sr, light, true);
+  }
   // the whole machine over an hour or more: GPU power and tok/s, each scaled to its own peak in the window
   function drawNode(cv, pts, light){
     const C = palette(light), now = Date.now();
@@ -885,6 +946,11 @@
       arr.push([now, g.util, mp]);
       while (arr.length && now - arr[0][0] > KEEP * 1000) arr.shift();
     }
+    if (j.cpu) {
+      const arr = H.cpu || (H.cpu = []);
+      arr.push([now, j.cpu.util, j.cpu.temp]);
+      while (arr.length && now - arr[0][0] > KEEP * 1000) arr.shift();
+    }
   }
   async function seedHistory(h){
     try {
@@ -893,8 +959,9 @@
       const j = await r.json();
       const now = Date.now();
       const H = S.hist[h] || (S.hist[h] = {});
-      for (const [k, pts] of Object.entries((j && j.gpus) || {})) {
-        if (!/^\d{1,2}$/.test(k)) continue;
+      const series = Object.entries((j && j.gpus) || {}).filter(([k]) => /^\d{1,2}$/.test(k));
+      if (j && Array.isArray(j.cpu)) series.push(['cpu', j.cpu]);
+      for (const [k, pts] of series) {
         const cur = H[k] || [];
         const first = cur.length ? cur[0][0] : Infinity;
         if (!Array.isArray(pts)) continue;
@@ -908,11 +975,12 @@
     try {
       const r = await fetch(url(h, 'long'), {cache:'no-store', credentials:'same-origin'});
       if (!r.ok) return;
-      const j = await r.json(), now = Date.now(), out = {gpus: {}, node: []};
+      const j = await r.json(), now = Date.now(), out = {gpus: {}, node: [], cpu: []};
       const conv = (pts, n) => (Array.isArray(pts) ? pts : []).filter(Array.isArray).slice(-1500)
         .map(p => [now - (numOr(p[0]) || 0) * 1000].concat(Array.from({length: n}, (_, i) => numOr(p[i + 1]))));
       for (const [k, pts] of Object.entries((j && j.gpus) || {})) if (/^\d{1,2}$/.test(k)) out.gpus[k] = conv(pts, 4);
       out.node = conv(j && j.node, 2);
+      out.cpu = conv(j && j.cpu, 2);
       S.long[h] = out;
       render(h); drawWin(h);
     } catch(e) {}
@@ -1106,10 +1174,9 @@
             <canvas class="spark"></canvas>
             <div class="kv3"><div><span>PREFILL</span><b data-k="pre"></b></div><div><span>DECODE</span><b data-k="dec"></b></div><div><span>TTFT p50</span><b data-k="ttft"></b></div></div>
           </div>
-          <div class="wrow2">
-            <div class="wc stat"><span class="lab">CPU</span><div data-k="cpu"></div><div class="pbar"><i data-k="cpubar"></i></div></div>
-            <div class="wc stat"><span class="lab">RAM</span><div data-k="ram"></div><div class="pbar"><i data-k="rambar"></i></div></div>
-          </div>
+          <div class="wc"><div class="gt ct"><div class="gh">▦ CPU <span class="nm" data-k="cnm"></span><span class="tmp" data-k="ctmp"></span></div>${ring(null)}<div class="meters" data-k="cmeters"></div></div>
+            <div class="cores" data-k="cores"></div></div>
+          <div class="wc stat"><span class="lab">RAM</span><div data-k="ram"></div><div class="pbar"><i data-k="rambar"></i></div></div>
           <div class="wc"><span class="lab">Serving</span><div class="svl" data-k="svl"></div></div>
         </div>
         <div class="gpanel"><div class="lab">GPU${gpus.length > 1 ? 's' : ''}</div>
@@ -1123,16 +1190,18 @@
           </div>` : ''}
         </div>
       </div>
-      <div class="whist">${gpus.map(() => '<div class="chart"><canvas style="width:100%;height:100%"></canvas></div>').join('')}${gpus.length ? '<div class="chart nodec" hidden><canvas style="width:100%;height:100%"></canvas></div>' : ''}</div>
+      <div class="whist">${gpus.map(() => '<div class="chart"><canvas style="width:100%;height:100%"></canvas></div>').join('')}<div class="chart cpuc"><canvas style="width:100%;height:100%"></canvas></div>${gpus.length ? '<div class="chart nodec" hidden><canvas style="width:100%;height:100%"></canvas></div>' : ''}</div>
       <details class="wproc"><summary data-k="psum"></summary>
         <table><colgroup><col style="width:9ch"><col style="width:11ch"><col style="width:5ch"><col style="width:13ch"><col style="width:7ch"><col></colgroup>
         <thead><tr><th>PID</th><th>USER</th><th>DEV</th><th>${apple ? 'MEM' : 'GPU MEM'}</th><th>CPU</th><th>COMMAND</th></tr></thead>
         <tbody data-k="ptb"></tbody></table></details>`;
       const r = {};
       body.querySelectorAll('[data-k]').forEach(x => { r[x.dataset.k] = x; });
-      r.tiles = [...body.querySelectorAll('.gt')].map(t => ({nm: t.querySelector('.nm'), tmp: t.querySelector('.tmp'),
+      r.tiles = [...body.querySelectorAll('.gt:not(.ct)')].map(t => ({nm: t.querySelector('.nm'), tmp: t.querySelector('.tmp'),
         arc: t.querySelectorAll('.ring circle')[1], pct: t.querySelector('.ring text'), meters: t.querySelector('.meters')}));
-      r.charts = [...body.querySelectorAll('.whist .chart:not(.nodec) canvas')];
+      r.charts = [...body.querySelectorAll('.whist .chart:not(.nodec):not(.cpuc) canvas')];
+      r.cpuc = body.querySelector('.whist .cpuc canvas');
+      r.carc = body.querySelectorAll('.ct .ring circle')[1]; r.cpct = body.querySelector('.ct .ring text');
       r.nodec = body.querySelector('.whist .nodec');
       r.spark = body.querySelector('canvas.spark');
       w.r = r; w.sig = sig; body._h = null;
@@ -1143,12 +1212,25 @@
     setText(r.pre, llm.some(s => s.prefill_tps != null) ? pre.toFixed(1) + ' tok/s' : '–');
     setText(r.dec, reported ? tps.toFixed(1) + ' tok/s' : '–');
     setText(r.ttft, p50.length ? fmtMs(Math.min(...p50)) : '–');
-    setHTML(r.cpu, `<b>${ho.cpu == null ? 'N/A' : Math.round(ho.cpu) + '%'}</b>`);
-    setW(r.cpubar, Math.max(0, Math.min(100, ho.cpu || 0)));
+    const RC = 2 * Math.PI * 36, ARC = 0.8 * RC;
+    const c = j.cpu || {util: ho.cpu, per_core: [], load: []}, cu = c.util;
+    const cdash = `${(ARC * Math.max(0, Math.min(100, cu || 0)) / 100).toFixed(2)} ${RC}`;
+    if (r.carc._d !== cdash) { r.carc.setAttribute('stroke-dasharray', cdash); r.carc._d = cdash; }
+    setText(r.cpct, cu == null ? 'N/A' : Math.round(cu) + '%');
+    setText(r.cnm, c.model || '');
+    setText(r.ctmp, c.temp != null ? Math.round(c.temp) + '°' : '');
+    const cld = (c.load || []).filter(v => v != null);
+    const ccnt = c.p_cores != null && c.e_cores != null ? `${c.p_cores}P + ${c.e_cores}E`
+      : c.cores && c.threads && c.cores !== c.threads ? `${c.cores} / ${c.threads}` : String(c.threads || c.cores || '–');
+    setHTML(r.cmeters, `<div class="prow"><span>${c.p_cores == null && c.cores && c.threads && c.cores !== c.threads ? 'CORES / THREADS' : 'CORES'}</span></div><div class="mv">${esc(ccnt)}</div>
+` + (c.clock == null && !c.clock_max ? '' : `
+        <div class="prow"><span>CLOCK</span><span>${c.clock_max && c.clock != null ? Math.round(pct(c.clock, c.clock_max)) + '%' : ''}</span></div>
+        <div class="mv">${c.clock == null ? 'N/A' : Math.round(c.clock) + (c.clock_max ? ' / ' + Math.round(c.clock_max) : '') + ' MHz'}</div>${bar(c.clock_max ? pct(c.clock, c.clock_max) : 0, 'g')}`) + `
+        <div class="prow"><span>LOAD 1 / 5 / 15 MIN</span></div><div class="mv">${cld.length ? cld.map(v => v.toFixed(2)).join(' / ') : 'N/A'}</div>`);
+    setHTML(r.cores, (c.per_core || []).map((v, i) => `<i title="core ${i}: ${v == null ? 'N/A' : Math.round(v) + '%'}"><b style="height:${Math.max(0, Math.min(100, v || 0)).toFixed(0)}%"></b></i>`).join(''));
     setHTML(r.ram, `<b>${ho.mem_used == null ? 'N/A' : (ho.mem_used / 1073741824).toFixed(1)}</b><small>/ ${ho.mem_total ? (ho.mem_total / 1073741824).toFixed(1) : '?'} GiB</small>`);
     setW(r.rambar, pct(ho.mem_used, ho.mem_total));
     setHTML(r.svl, svcRows);
-    const RC = 2 * Math.PI * 36, ARC = 0.8 * RC;
     gpus.forEach((g, i) => {
       const t = r.tiles[i]; if (!t) return;
       const mp = pct(g.mem_used, g.mem_total), pp = pct(g.power, g.power_limit);
@@ -1177,7 +1259,8 @@
   function drawWin(h){
     const w = W.open[h]; if (!w || !w.r) return;
     const j = (S.data[h] || {}).j; if (!j) return;
-    const lg = S.long[h] || {gpus: {}, node: []};
+    const lg = S.long[h] || {gpus: {}, node: [], cpu: []};
+    if (w.r.cpuc) drawCpu(w.r.cpuc, (S.hist[h] || {}).cpu || [], true, lg.cpu || []);
     (j.gpus || []).forEach((g, i) => { if (w.r.charts[i]) drawChart(w.r.charts[i], 'GPU' + g.index, (S.hist[h] || {})[String(g.index)] || [], true, lg.gpus[String(g.index)] || []); });
     if (w.r.nodec) { w.r.nodec.hidden = !LONG(); if (LONG()) drawNode(w.r.nodec.firstChild, lg.node, true); }
     drawSpark(w.r.spark, (W.spark || {})[h] || []);

@@ -237,6 +237,117 @@ class Targets(unittest.TestCase):
         self.assertEqual(gw.friendly_ssh_error([], True), "connection closed")
 
 
+class CpuStats(unittest.TestCase):
+    STAT1 = "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\nintr 1 2 3\n"
+    STAT2 = "cpu  200 0 200 1000 0 0 0 0 0 0\ncpu0 150 0 100 450 0 0 0 0\ncpu1 50 0 100 550 0 0 0 0\nintr 1 2 3\n"
+    CPUINFO = ("processor\t: 0\nmodel name\t: AMD Ryzen 9  7950X 16-Core Processor\nphysical id\t: 0\ncore id\t: 0\ncpu MHz\t\t: 3000.000\n\n"
+               "processor\t: 1\nmodel name\t: AMD Ryzen 9  7950X 16-Core Processor\nphysical id\t: 0\ncore id\t: 0\ncpu MHz\t\t: 5000.000\n\n")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.proc, self.sys = os.path.join(self.dir, "proc"), os.path.join(self.dir, "sys")
+        self.put("proc/stat", self.STAT1)
+        self.put("proc/cpuinfo", self.CPUINFO)
+        self.put("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def put(self, rel, text):
+        path = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_usage_per_core(self):
+        a, b = gw.parse_proc_stat(self.STAT1), gw.parse_proc_stat(self.STAT2)
+        self.assertEqual(sorted(a), ["cpu", "cpu0", "cpu1"])
+        self.assertEqual(gw.busy_pct(a["cpu"], b["cpu"]), 50.0)
+        self.assertEqual(gw.busy_pct(a["cpu0"], b["cpu0"]), 75.0)
+        self.assertEqual(gw.busy_pct(a["cpu1"], b["cpu1"]), 25.0)
+        self.assertIsNone(gw.busy_pct(None, b["cpu"]))
+        self.assertIsNone(gw.busy_pct(b["cpu"], b["cpu"]))
+        self.assertEqual(gw.parse_proc_stat("cpu x y\ncpu0 1 2\njunk"), {})
+
+    def test_cpuinfo(self):
+        self.assertEqual(gw.parse_cpuinfo(self.CPUINFO), ("AMD Ryzen 9 7950X 16-Core Processor", 1))
+        self.assertEqual(gw.parse_cpuinfo("Hardware\t: BCM2835\nModel\t: Raspberry Pi 4 Model B\n"), ("BCM2835", None))
+        self.assertEqual(gw.parse_cpuinfo(""), (None, None))
+
+    def test_temperature_sensors(self):
+        self.assertEqual(gw.find_cpu_temp_files(self.sys), [])
+        self.put("sys/class/hwmon/hwmon0/name", "nvme\n")
+        self.put("sys/class/hwmon/hwmon0/temp1_input", "70000\n")
+        self.put("sys/class/thermal/thermal_zone0/type", "x86_pkg_temp\n")
+        self.put("sys/class/thermal/thermal_zone0/temp", "51000\n")
+        zone = os.path.join(self.sys, "class/thermal/thermal_zone0/temp")
+        self.assertEqual(gw.find_cpu_temp_files(self.sys), [zone])        # no CPU hwmon: the thermal zone
+        self.put("sys/class/hwmon/hwmon1/name", "k10temp\n")
+        for i, (label, v) in enumerate((("Tctl", 64000), ("Tccd1", 60000)), 1):
+            self.put("sys/class/hwmon/hwmon1/temp%d_label" % i, label + "\n")
+            self.put("sys/class/hwmon/hwmon1/temp%d_input" % i, "%d\n" % v)
+        self.assertEqual(gw.find_cpu_temp_files(self.sys), [os.path.join(self.sys, "class/hwmon/hwmon1/temp1_input")])
+
+    def test_sample(self):
+        self.put("sys/class/hwmon/hwmon2/name", "coretemp\n")
+        self.put("sys/class/hwmon/hwmon2/temp1_label", "Package id 0\n")
+        self.put("sys/class/hwmon/hwmon2/temp1_input", "48500\n")
+        self.put("sys/class/hwmon/hwmon2/temp2_label", "Core 0\n")
+        self.put("sys/class/hwmon/hwmon2/temp2_input", "99000\n")
+        for c, khz in (("cpu0", 3000000), ("cpu1", 4000000)):
+            self.put("sys/devices/system/cpu/%s/cpufreq/scaling_cur_freq" % c, "%d\n" % khz)
+        self.put("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5700000\n")
+        h = gw.LinuxHost(self.proc, self.sys)
+        host, cpu = h.sample()
+        self.assertEqual((host["cpu"], cpu["per_core"], host["mem_used"], host["mem_total"]), (None, [], 750 * 1024, 1000 * 1024))
+        self.put("proc/stat", self.STAT2)
+        host, cpu = h.sample()
+        self.assertEqual(host["cpu"], 50.0)
+        self.assertEqual({k: cpu[k] for k in ("util", "per_core", "threads", "cores", "clock", "clock_max", "temp")},
+                         {"util": 50.0, "per_core": [75.0, 25.0], "threads": 2, "cores": 1, "clock": 3500,
+                          "clock_max": 5700, "temp": 48.5})
+        self.assertTrue(cpu["model"].startswith("AMD Ryzen"))
+
+    def test_clock_falls_back_to_cpuinfo(self):
+        self.assertEqual(gw.LinuxHost(self.proc, self.sys).clock(), 4000)
+
+    def test_history_and_exports(self):
+        hist = {}
+        gw.record_hist(hist, [{"index": 0, "util": 5}], 100.0)
+        gw.record_cpu(hist, {"util": 40.0, "temp": 55.0}, 100.0)
+        gw.record_cpu(hist, "junk", 101.0)
+        with mock.patch("time.time", return_value=101.0):
+            j = gw.hist_json(hist)
+        self.assertEqual((list(j["gpus"]), j["cpu"]), (["0"], [[1.0, 40.0, 55.0]]))
+
+        h = gw.LongHist()
+        base = 1_000_000 * gw.LONG_STEP
+        with mock.patch("time.time", return_value=base + 200):
+            h.add(base, [], None, {"util": 10.0, "temp": 50.0})
+            h.add(base + 1, [], None, {"util": 30.0, "temp": 60.0})
+            h.add(base + gw.LONG_STEP, [], None, None)
+            d = h.dump()
+            self.assertEqual(d["cpu"], [[base + gw.LONG_STEP, 20.0, 60.0]])
+            self.assertEqual(gw.LongHist(d).dump()["cpu"], d["cpu"])
+
+        snap = gw.Demo("nas").collect()
+        snap.update(hostname="nas", ts=time.time())
+        text = gw.prometheus([("10.0.0.10", snap, None)]).decode()
+        for name in ("host_cpu_temperature_celsius", "host_cpu_clock_mhz", "host_load1", "host_load15", "host_cpu_threads"):
+            self.assertIn("\ngpuwatch_%s{" % name, text)
+        self.assertIn('gpuwatch_host_cpu_core_utilization_percent{core="15",target="10.0.0.10",host="nas"}', text)
+        one = gw.summary_one("10.0.0.10", snap, None)
+        self.assertEqual(one["cpu_temp_c"], round(snap["cpu"]["temp"]))
+        self.assertEqual(one["load_1m"], snap["cpu"]["load"][0])
+        apple = gw.Demo("apple").collect()
+        apple.update(hostname="mac", ts=time.time())
+        one = gw.summary_one("10.0.0.40", apple, None)
+        self.assertEqual((one["cpu_temp_c"], one["cpu_clock_mhz"]), (None, None))
+        old = dict(apple, cpu=None)          # a collector from before CPU details
+        self.assertIsNone(gw.summary_one("10.0.0.40", old, None)["load_1m"])
+        self.assertNotIn("host_load1", gw.prometheus([("10.0.0.40", old, None)]).decode())
+
+
 class History(unittest.TestCase):
     def test_minute_averages(self):
         h = gw.LongHist()
@@ -245,7 +356,7 @@ class History(unittest.TestCase):
             for i, (u, p, t) in enumerate(((10, 100, 40), (30, 200, 50))):
                 h.add(base + i, [{"index": 0, "util": u, "mem_used": 1, "mem_total": 4, "power": p, "temp": t},
                                  {"index": 1, "util": None, "power": 50}], 20.0 + i)
-            self.assertEqual(h.dump(), {"gpus": {}, "node": []})          # the minute isn't over yet
+            self.assertEqual(h.dump(), {"gpus": {}, "node": [], "cpu": []})   # the minute isn't over yet
             h.add(base + gw.LONG_STEP, [{"index": 0, "util": 90}], None)
             d = h.dump()
         end = base + gw.LONG_STEP
@@ -259,12 +370,12 @@ class History(unittest.TestCase):
                           "evil": [[now, 1, 1, 1, 1]], "1": "nope"},
                  "node": [[now - 60, 70.0, None], None, ["x", 1, 2]]}
         h = gw.LongHist(saved)
-        self.assertEqual(h.dump(), {"gpus": {"0": [[now - 60, 50.0, 60.0, 70.0, 40.0]]}, "node": [[now - 60, 70.0, None]]})
+        self.assertEqual(h.dump(), {"gpus": {"0": [[now - 60, 50.0, 60.0, 70.0, 40.0]]}, "node": [[now - 60, 70.0, None]], "cpu": []})
         j = h.to_json()
         self.assertEqual(j["step"], gw.LONG_STEP)
         self.assertAlmostEqual(j["gpus"]["0"][0][0], 60, delta=2)
         for junk in (None, [], "x", {"gpus": [], "node": {}}):
-            self.assertEqual(gw.LongHist(junk).dump(), {"gpus": {}, "node": []})
+            self.assertEqual(gw.LongHist(junk).dump(), {"gpus": {}, "node": [], "cpu": []})
 
     def test_short_history_ignores_junk(self):
         hist = {}
