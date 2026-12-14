@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+- **CPU stats next to the GPU ones.** Each card now has a CPU usage bar styled like the GPU bar, with RAM and the CPU temperature under it. The expanded card shows the CPU model, cores and threads, clock, temperature, load average, a total usage bar and one bar per core; detail windows get a CPU tile with a usage ring and a per-core strip. A CPU graph (usage and temperature) sits next to the GPU graphs, from 1 minute to 24 hours, and the hub keeps it in its on-disk history.
+- Prometheus: `host_cpu_core_utilization_percent`, `host_cpu_temperature_celsius`, `host_cpu_clock_mhz`, `host_cpu_threads`, `host_load1`/`5`/`15`. `/api/summary` and MQTT: `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, with CPU temperature and load as Home Assistant sensors.
+
+No new requirements: on Linux everything comes from `/proc` and `/sys` as the normal SSH user. On macOS the CPU shows usage, performance/efficiency cores and load; clock and temperature would need root there and are left out. CPU power is not measured.
+
 ## 2.0.2
 
 ### Fixed

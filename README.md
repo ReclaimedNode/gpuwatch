@@ -24,7 +24,8 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 ## Features
 
 - **Detail windows:** ⧉ opens a machine in a floating window that you can move, resize and stack. It shows per-GPU tiles with utilization rings and VRAM/power bars, headline tok/s with a sparkline, and a serving panel (prefill/decode tok/s, TTFT p50/p95, running/waiting, KV cache %), plus graphs and processes. Esc closes the top one.
-- **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature, host CPU/RAM and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, graphs and a process table.
+- **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature, a CPU usage bar with RAM and CPU temperature, and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, the CPU with a bar per core, graphs and a process table.
+- **CPU:** model and core count, total and per-core usage, clock, package temperature and load average, with its own graph (15 minutes sample by sample, 1 to 24 hours from the hub's history). Nothing extra to install or allow: Linux reads `/proc` and `/sys` as the normal SSH user; macOS shows usage, P/E cores and load (clock and temperature there would need root, so they are left out). CPU power is not measured.
 - **Graphs from 1 minute to 24 hours:** the last 15 minutes sample by sample; 1, 6 and 24 hours from one-minute averages (utilization, memory, temperature, GPU power and tok/s) that the hub keeps on disk, so they survive a restart or update.
 - **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
 - **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
@@ -124,7 +125,7 @@ Point the hub at the broker Home Assistant uses and every machine appears under 
       GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD}
 ```
 
-Each machine becomes a device with these entities: GPU utilization (average and busiest GPU), GPU memory (percent, used, free), GPU power, GPU energy (kWh, usable in the Energy dashboard), GPU temperature, tokens per second, efficiency (tok/s per watt), requests running and queued, CPU, RAM, the loaded model, and a **Reporting** connectivity sensor that turns off when the machine stops answering. That last one is the one to alert on.
+Each machine becomes a device with these entities: GPU utilization (average and busiest GPU), GPU memory (percent, used, free), GPU power, GPU energy (kWh, usable in the Energy dashboard), GPU temperature, tokens per second, efficiency (tok/s per watt), requests running and queued, CPU, CPU temperature, CPU load (1 min), RAM, the loaded model, and a **Reporting** connectivity sensor that turns off when the machine stops answering. That last one is the one to alert on.
 
 Topics, if you want them elsewhere:
 
@@ -154,6 +155,7 @@ Metrics (all prefixed `gpuwatch_`):
 | | |
 |---|---|
 | Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
+| CPU | `host_cpu_core_utilization_percent` (label: `core`), `host_cpu_temperature_celsius`, `host_cpu_clock_mhz`, `host_cpu_threads`, `host_load1`/`5`/`15` |
 | GPU | `gpu_utilization_percent`, `gpu_memory_used_bytes`/`_total_bytes`, `gpu_power_watts`, `gpu_power_limit_watts`, `gpu_temperature_celsius`, `gpu_fan_speed_percent`, `gpu_clock_graphics_mhz`, `gpu_clock_memory_mhz`, `gpu_encoder_utilization_percent`, `gpu_decoder_utilization_percent`, `gpu_pcie_rx_megabytes_per_second`/`_tx_` |
 | Process | `process_gpu_memory_bytes` (labels: `pid`, `user`, `command`, `gpu`) |
 | Service | `service_requests_running`/`_queued`, `service_tokens_per_second`, `service_prefill_tokens_per_second`, `service_kv_cache_usage_ratio`, `service_ttft_p50_seconds`/`_p95_seconds`, `service_models_loaded`, `service_cameras`, `service_camera_fps` |
@@ -177,7 +179,7 @@ Energy and efficiency count GPU power only (what `nvidia-smi` or `powermetrics` 
             - { field: tps, label: tok/s }
 ```
 
-Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `ram_percent`, `running`, `queued`, `model`.
+Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, `ram_percent`, `running`, `queued`, `model`.
 
 `/api/summary` gives fleet totals; `/api/summary/<ip-or-hostname>` gives one machine.
 
