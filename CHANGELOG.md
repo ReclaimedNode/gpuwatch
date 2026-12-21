@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1
+
+### Changed
+- **A temperature for every GPU on the overview card.** A machine with several GPUs used to show only the hottest one (marked `max`). The card now lists each GPU's temperature in GPU order, each coloured by its own threshold (yellow from 75°C, red from 85°C); a GPU with no reading shows as a dash, and a long list wraps onto a second line. The Home Assistant / MQTT sensor and `/api/summary` still report the hottest GPU (`temp_max_c`), and Prometheus still has one `gpu_temperature_celsius` per GPU.
+
 ## 2.1.0
 
 ### Added
