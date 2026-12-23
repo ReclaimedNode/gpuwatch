@@ -1,5 +1,5 @@
 # gpuwatch hub: agentless, nvtop-style GPU dashboard (collects over SSH)
-FROM python:3.12-alpine
+FROM python:3.15-alpine
 
 # the base image can lag behind Alpine's security fixes
 RUN apk upgrade --no-cache \
