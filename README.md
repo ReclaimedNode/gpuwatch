@@ -2,7 +2,7 @@
 
 **An nvtop-style web dashboard for every GPU machine on your LAN: NVIDIA and Apple Silicon side by side, with no agent to install.**
 
-One small container (the *hub*) connects to each machine over SSH, runs a tiny collector in memory, and streams live GPU stats back to a single page. It also recognises what each machine is serving (vLLM, llama.cpp, Ollama, oMLX, InvokeAI, ComfyUI, Plex, Jellyfin, Frigate) and shows requests, queue and tokens/s.
+One small container (the *hub*) connects to each machine over SSH, runs a tiny collector in memory, and streams live GPU stats back to a single page. It also recognises what each machine is serving (vLLM, TensorFold, llama.cpp, Ollama, oMLX, InvokeAI, ComfyUI, Plex, Jellyfin, Frigate) and shows requests, queue and tokens/s.
 
 ![Fleet overview](docs/screenshots/overview.png)
 
@@ -36,6 +36,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
   | Server | Shows |
   |---|---|
   | vLLM | model, running/queued, prefill and decode tok/s, TTFT p50/p95, KV cache % |
+  | TensorFold | model, running/queued, prefill and decode tok/s, TTFT p50/p95, KV cache % |
   | llama.cpp `llama-server` | model, busy slots (+ prefill/decode tok/s, queue and KV cache with `--metrics`) |
   | Ollama | loaded models |
   | oMLX and other OpenAI-compatible APIs | model list |
