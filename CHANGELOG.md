@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+- **TensorFold servers show their live numbers:** running and queued requests, prefill and decode tok/s, TTFT and KV cache use, from its `/metrics` and `/health`.
+
+### Fixed
+- A TensorFold server that also answers Ollama's API was labelled Ollama.
+
 ## 2.2.0
 
 ### Added

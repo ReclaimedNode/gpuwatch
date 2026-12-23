@@ -50,7 +50,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -897,7 +897,7 @@ CHECK_SECONDS = 30      # TCP liveness check of services already found
 REFRESH_SECONDS = 300   # re-read a known service's version / model list (one request to an endpoint it has)
 DROP_AFTER = 3          # failed checks before a service is dropped until the next full scan
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-KIND_LABEL = {"vllm": "vLLM", "llamacpp": "llama.cpp", "ollama": "Ollama", "openai": "OpenAI API",
+KIND_LABEL = {"vllm": "vLLM", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
               "invokeai": "InvokeAI", "comfyui": "ComfyUI", "plex": "Plex", "jellyfin": "Jellyfin", "frigate": "Frigate",
               "custom": "service"}
 
@@ -1074,6 +1074,8 @@ def identify(base, key=None, loose=False):
             kind = "openai"
             if "vllm" in owners:
                 kind = "vllm"
+            elif "tensorfold" in owners:         # before the Ollama check: it answers /api/ps too
+                kind = "tensorfold"
             elif "llamacpp" in owners:
                 kind = "llamacpp"
             else:
@@ -1121,7 +1123,7 @@ def refresh_identity(kind, base, key=None):
     if kind == "frigate":
         st, body = http_get(base + "/api/version")
         return {"version": body.strip()[:20]} if st == 200 and body.strip() else {}
-    if kind in ("vllm", "llamacpp", "openai", "ollama"):
+    if kind in ("vllm", "tensorfold", "llamacpp", "openai", "ollama"):
         st, body = http_get(base + "/v1/models", key=key, timeout=2.0)
         j = jload(body) if st == 200 else None
         if isinstance(j, dict) and isinstance(j.get("data"), list):
@@ -1302,7 +1304,7 @@ class Services:
             base, key, kind = f["_base"], f.get("_key"), f["kind"]
             upd = {}
             st = 0                # stays 0 for kinds that are not polled; None = the service did not answer
-            if kind in ("vllm", "llamacpp"):
+            if kind in ("vllm", "tensorfold", "llamacpp"):
                 st, body = http_get(base + "/metrics", key=key, timeout=1.5)
                 if st == 200 and body:
                     if kind == "vllm":
@@ -1312,6 +1314,14 @@ class Services:
                         if kv is None:
                             kv = prom_avg(body, "vllm:gpu_cache_usage_perc")
                         ttft = prom_hist(body, "vllm:time_to_first_token_seconds")
+                    elif kind == "tensorfold":
+                        run_, que = prom_sum(body, "tensorfold:requests_running"), prom_sum(body, "tensorfold:requests_waiting")
+                        # its token counter moves only when a request finishes; the live ones are in a gauge
+                        tok, ptok = prom_sum(body, "tensorfold:generation_tokens_total"), prom_sum(body, "tensorfold:prompt_tokens_total")
+                        if tok is not None:
+                            tok += prom_sum(body, "tensorfold:generation_tokens_running") or 0.0
+                        kv = prom_avg(body, "tensorfold:kv_cache_usage_ratio")
+                        ttft = prom_hist(body, "tensorfold:time_to_first_token_seconds")
                     else:
                         run_, que = prom_sum(body, "llamacpp:requests_processing"), prom_sum(body, "llamacpp:requests_deferred")
                         tok, ptok = prom_sum(body, "llamacpp:tokens_predicted_total"), prom_sum(body, "llamacpp:prompt_tokens_total")
@@ -1326,6 +1336,14 @@ class Services:
                         if prev and now > prev[1] and val >= prev[0]:
                             upd[field] = round((val - prev[0]) / (now - prev[1]), 1)
                         self.counters[(base, field)] = (val, now)
+                    if kind == "tensorfold":     # newer versions measure their live speed themselves
+                        st2, b2 = http_get(base + "/health", key=key, timeout=1.5)
+                        j = jload(b2) if st2 == 200 else None
+                        live = j.get("live") if isinstance(j, dict) else None
+                        for field, name in (("tps", "decode_tokens_per_second"), ("prefill_tps", "prefill_tokens_per_second")):
+                            v = fnum(live.get(name)) if isinstance(live, dict) else None
+                            if v is not None:
+                                upd[field] = round(v, 1)
                     if ttft:   # TTFT percentiles over the last ~60 s of requests
                         hq = self.ttft_hist.setdefault(base, deque())
                         hq.append((now, ttft))
@@ -1383,7 +1401,7 @@ def demo_services(mode):
                  "tps": round(28 + 6 * math.sin(t / 3), 1), "prefill_tps": round(410 + 120 * math.sin(t / 5), 1),
                  "kv_cache": round(0.22 + 0.08 * math.sin(t / 9), 3), "ttft_p50": 0.21, "ttft_p95": 0.48}]
     if mode == "spark":
-        return [{"kind": "vllm", "name": "vLLM", "port": 8000, "models": ["qwen4-35b"], "running": 1, "queued": 0,
+        return [{"kind": "tensorfold", "name": "TensorFold", "port": 8888, "models": ["qwen4-35b"], "running": 1, "queued": 0,
                  "tps": round(44 + 8 * math.sin(time.time() / 4), 1)}]
     if mode == "applemax":
         return [{"kind": "llamacpp", "name": "llama.cpp", "port": 8001, "models": ["gemma4-12b"], "running": 1},

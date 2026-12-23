@@ -1143,7 +1143,7 @@
     tag.textContent = gpus.length ? (apple ? gpus[0].name.replace(/^Apple /, '') : (gpus.length > 1 ? gpus.length + '× ' : '') + [...new Set(gpus.map(g => g.name.replace(/^NVIDIA /, '')))].join(' + ')) : 'no GPU';
 
     // throughput history for the sparkline
-    const llm = svcs.filter(s => ['vllm', 'llamacpp', 'ollama', 'openai'].includes(s.kind));
+    const llm = svcs.filter(s => ['vllm', 'tensorfold', 'llamacpp', 'ollama', 'openai'].includes(s.kind));
     const tps = llm.reduce((a, s) => a + (s.tps || 0), 0), pre = llm.reduce((a, s) => a + (s.prefill_tps || 0), 0);
     const p50 = llm.map(s => s.ttft_p50).filter(v => v != null), p95 = llm.map(s => s.ttft_p95).filter(v => v != null);
     const reported = llm.some(s => s.tps != null);

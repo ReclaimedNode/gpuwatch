@@ -578,6 +578,44 @@ class ServiceIdentity(unittest.TestCase):
         finally:
             inv.stop()
 
+    TF_METRICS = """# TYPE tensorfold:requests_running gauge
+tensorfold:requests_running 1
+tensorfold:requests_waiting 2
+tensorfold:generation_tokens_running %d
+tensorfold:prompt_tokens_total 677
+tensorfold:prompt_tokens_cached_total 9999
+tensorfold:generation_tokens_total 4856
+tensorfold:kv_cache_usage_ratio{pool="0"} 0.25
+tensorfold:time_to_first_token_seconds_bucket{le="0.5"} 7
+tensorfold:time_to_first_token_seconds_bucket{le="+Inf"} 12
+"""
+
+    def test_tensorfold(self):
+        pages = {"/v1/models": '{"data": [{"id": "DeepSeek-V4.1-Flash-1214", "owned_by": "tensorfold"}]}',
+                 "/api/ps": '{"models": [{"name": "DeepSeek-V4.1-Flash-1214"}]}',
+                 "/health": '{"status": "ok", "live": {"decode_tokens_per_second": 59.54, "prefill_tokens_per_second": 0.0}}',
+                 "/metrics": self.TF_METRICS % 100}
+
+        def get(url, want_headers=False, **kw):
+            body = pages.get(url[len("http://h:8888"):])
+            r = (404, "") if body is None else (200, body)
+            return r + ({},) if want_headers else r
+        with mock.patch.object(gw, "http_get", side_effect=get):
+            r = gw.identify("http://h:8888")
+            self.assertEqual((r["kind"], r["models"]), ("tensorfold", ["DeepSeek-V4.1-Flash-1214"]))
+            s = self.services([dict(r, name="TensorFold", port=8888, _base="http://h:8888")])
+            s._poll()
+            got = s.snapshot()[0]
+            self.assertEqual([got[k] for k in ("running", "queued", "tps", "prefill_tps", "kv_cache")], [1, 2, 59.5, 0.0, 0.25])
+            # a version without live speeds: from the token counters, including tokens of unfinished requests
+            pages["/health"] = '{"status": "ok"}'
+            pages["/metrics"] = self.TF_METRICS % 200
+            s.counters = {k: (v, t - 2.0) for k, (v, t) in s.counters.items()}
+            s._poll()
+            got = s.snapshot()[0]
+            self.assertTrue(45 < got["tps"] <= 50, got["tps"])
+            self.assertEqual(got["prefill_tps"], 0.0)
+
     def test_what_each_kind_re_reads(self):
         pages = {"/identity": '<MediaContainer size="0" machineIdentifier="x" version="1.43.0.1234-abc"></MediaContainer>',
                  "/System/Info/Public": '{"ProductName": "Jellyfin Server", "Version": "10.12.0"}',
@@ -586,7 +624,7 @@ class ServiceIdentity(unittest.TestCase):
             self.assertEqual(gw.refresh_identity("plex", "http://h:1"), {"version": "1.43.0.1234"})
             self.assertEqual(gw.refresh_identity("jellyfin", "http://h:1"), {"version": "10.12.0"})
             self.assertEqual(gw.refresh_identity("frigate", "http://h:1"), {"version": "0.17.1-abc"})
-            for kind in ("vllm", "llamacpp", "openai", "ollama"):
+            for kind in ("vllm", "tensorfold", "llamacpp", "openai", "ollama"):
                 self.assertEqual(gw.refresh_identity(kind, "http://h:1"), {"models": ["new-model", "second"], "auth": False})
         with mock.patch.object(gw, "http_get", return_value=(None, "")) as g:
             for kind in ("invokeai", "plex", "jellyfin", "frigate", "vllm", "openai"):
