@@ -29,6 +29,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 - **Graphs from 1 minute to 24 hours:** the last 15 minutes sample by sample; 1, 6 and 24 hours from one-minute averages (utilization, memory, temperature, GPU power and tok/s) that the hub keeps on disk, so they survive a restart or update.
 - **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
 - **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
+- **DGX Spark (GB10)** and other NVIDIA GPUs that share the system's memory: `nvidia-smi` reports no memory for them, so the bar shows the machine's unified memory (all of it in use, by CPU and GPU). Per-process GPU memory still comes from `nvidia-smi`.
 - **Apple Silicon** via `ioreg`/`top` (plus `powermetrics` when allowed): GPU utilization, GPU-allocated memory against the wired limit (`iogpu.wired_limit_mb`), clock, power and thermal state.
 - **Service detection:** finds model and media servers by their APIs.
 
@@ -59,7 +60,7 @@ docker compose up -d
 
 Open `http://<host>:9180/` and sign in.
 
-Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get six simulated machines (no SSH needed).
+Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven simulated machines (no SSH needed).
 
 > On TrueNAS / Dockge / Arcane / Portainer: paste `compose.yaml` as a new stack, put the `.env` values in the stack's environment, and point `./data` at a dataset with **POSIX permissions** (not an SMB/NFSv4-ACL dataset: SSH refuses private keys whose permissions it can't verify).
 
@@ -77,6 +78,7 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get six simu
 
 **Requirements on each machine:** an SSH server and `python3` (3.8+, standard library only).
 - **Linux + NVIDIA:** `nvidia-smi` must work for that user.
+- **DGX Spark:** same as any Linux + NVIDIA machine, nothing extra.
 - **macOS:** turn on *System Settings → General → Sharing → Remote Login*. `python3` comes from the Xcode Command Line Tools.
 - **macOS, optional, for GPU clock/power/thermal:** allow exactly this one command:
 
