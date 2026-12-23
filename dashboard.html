@@ -512,6 +512,9 @@
   }
 
   // ---------- render ----------
+  // what the memory bar measures: an NVIDIA GPU without its own memory (DGX Spark) reports the system's
+  const isUnified = j => j.kind === 'nvidia' && (j.gpus || []).some(g => g.unified_total != null);
+  const memLabel = (j, own) => j.kind === 'apple' ? 'GPU MEM (wired)' : isUnified(j) ? 'UNIFIED MEM' : own || 'VRAM';
   function devLines(g, kind){
     const bw = v => v == null ? 'N/A' : v >= 1000 ? (v / 1000).toFixed(2) + ' GB/s' : Math.round(v) + ' MB/s';
     const L1 = `<span class="c">Device ${esc(g.index)}</span> [${esc(g.name)}]` + (g.bus ? ` <span class="m">${esc(g.bus)}</span>` : '') +
@@ -540,6 +543,8 @@
     if (kind === 'apple') {
       const lim = g.mem_total_is_default ? 'macOS default (~' + gi1(g.mem_total) + ')' : 'iogpu.wired_limit_mb = ' + Math.round(g.mem_total / MiB);
       out.push(`<span class="d">MEM = GPU-allocated memory vs wired limit · ${esc(lim)}` + (g.mem_in_use != null ? ` · active now ${gi1(g.mem_in_use)}` : '') + `</span>`);
+    } else if (g.unified_total != null) {
+      out.push('<span class="d">MEM = all system memory in use, shared by CPU and GPU · per-process GPU memory is in the table below</span>');
     }
     return out.join('\n');
   }
@@ -836,7 +841,7 @@
     // GPU memory (summed)
     const used = gpus.reduce((a, g) => a + (g.mem_used || 0), 0);
     const tot = gpus.reduce((a, g) => a + (g.mem_total || 0), 0);
-    e.mlab.textContent = j.kind === 'apple' ? 'GPU MEM (wired)' : 'VRAM';
+    e.mlab.textContent = memLabel(j);
     e.mfill.style.width = tot ? Math.min(100, 100 * used / tot) + '%' : '0';
     e.mv.textContent = tot ? `${gi1(used)} / ${gi1(tot)}` : '—';
     e.mf.textContent = tot ? `${gi1(Math.max(0, tot - used))} free · ${Math.round(100 * used / tot)}%` : '';
@@ -1186,7 +1191,7 @@
           <div class="gtiles">${gpus.map(g => `<div class="gt"><div class="gh">⬢ GPU ${esc(g.index)} <span class="nm"></span><span class="tmp"></span></div>${ring(null)}<div class="meters"></div></div>`).join('')
             || '<div class="wc">No supported GPU on this machine.</div>'}</div>
           ${gpus.length ? `<div class="gtot">
-            <div class="prow"><span>${apple ? 'GPU MEMORY' : 'GPU VRAM'}</span><span data-k="memtxt"></span></div><div class="pbar"><i data-k="membar"></i></div>
+            <div class="prow"><span>${apple ? 'GPU MEMORY' : memLabel(j, 'GPU VRAM')}</span><span data-k="memtxt"></span></div><div class="pbar"><i data-k="membar"></i></div>
             <div class="prow"><span>POWER</span><span data-k="powtxt"></span></div><div class="pbar g"><i data-k="powbar"></i></div>
             <div class="prow"><span>ENERGY</span><span data-k="entxt"></span></div>
             <div class="prow"><span>EFFICIENCY</span><span data-k="efftxt"></span></div>
@@ -1242,7 +1247,7 @@
       const dash = `${(ARC * Math.max(0, Math.min(100, g.util || 0)) / 100).toFixed(2)} ${RC}`;
       if (t.arc._d !== dash) { t.arc.setAttribute('stroke-dasharray', dash); t.arc._d = dash; }
       setText(t.pct, g.util == null ? 'N/A' : Math.round(g.util) + '%');
-      setHTML(t.meters, `<div class="prow"><span>${apple ? 'GPU MEM (wired)' : 'VRAM'}</span><span>${Math.round(mp)}%</span></div>
+      setHTML(t.meters, `<div class="prow"><span>${memLabel(j)}</span><span>${Math.round(mp)}%</span></div>
           <div class="mv">${fmtGB(g.mem_used)} / ${fmtGB(g.mem_total)}</div>${bar(mp)}
           <div class="prow"><span>POWER</span><span>${g.power_limit ? Math.round(pp) + '%' : ''}</span></div>
           <div class="mv">${g.power == null ? 'N/A' : Math.round(g.power) + (g.power_limit ? ' / ' + Math.round(g.power_limit) : '') + ' W'}</div>${bar(g.power_limit ? pp : 0, 'g')}` +

@@ -7,7 +7,7 @@ This one file is both halves:
   hub        (--hub)     the web server. Keeps one SSH session per machine, pipes this file into the
                          remote python3 and reads one JSON snapshot per line back.
   collector  (--stream)  what runs on each machine, in memory, for as long as the SSH session lasts.
-      NVIDIA (Linux):        nvidia-smi
+      NVIDIA (Linux):        nvidia-smi (plus /proc/meminfo where the GPU shares the system's memory: DGX Spark)
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), powermetrics (clock/power, root only)
       CPU (any machine):     /proc/stat, /proc/cpuinfo, /sys cpufreq and hwmon on Linux; top and sysctl on macOS
@@ -50,7 +50,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -227,9 +227,24 @@ def busy_pct(prev, cur):
     return max(0.0, min(100.0, 100.0 * (dt - di) / dt))
 
 
+# ARM's /proc/cpuinfo has no model name, only part numbers (implementer 0x41 = Arm)
+ARM_PARTS = {0xd08: "Cortex-A72", 0xd0b: "Cortex-A76", 0xd0c: "Neoverse-N1", 0xd40: "Neoverse-V1",
+             0xd42: "Cortex-A78AE", 0xd49: "Neoverse-N2", 0xd4f: "Neoverse-V2", 0xd85: "Cortex-X925",
+             0xd87: "Cortex-A725"}
+
+
+def arm_model(parts):
+    """CPU part numbers, one per core -> "10x Cortex-X925 + 10x Cortex-A725", or None if one is unknown."""
+    names = [ARM_PARTS.get(p) for p in parts]
+    if not names or None in names:
+        return None
+    kinds = sorted(set(names), key=lambda n: (-names.count(n), "-X" not in n, n))
+    return " + ".join("%dx %s" % (names.count(n), n) for n in kinds)
+
+
 def parse_cpuinfo(text):
     """`/proc/cpuinfo` -> (model name or None, physical cores or None)."""
-    model, cores, phys, core = None, set(), None, None
+    model, cores, phys, core, impl, parts = None, set(), None, None, None, []
     for line in text.splitlines() + [""]:
         if not line.strip():
             if phys is not None or core is not None:
@@ -244,12 +259,22 @@ def parse_cpuinfo(text):
             phys = v
         elif k == "core id":
             core = v
+        elif k == "CPU implementer":
+            impl = v.lower()
+        elif k == "CPU part" and impl == "0x41":
+            try:
+                parts.append(int(v, 16))
+            except ValueError:
+                parts.append(None)
+    model = model or arm_model(parts)
     return (re.sub(r"\s+", " ", model)[:80] if model else None), (len(cores) or None)
 
 
 # hwmon drivers that report the CPU package (and the sensor label to prefer when there are several)
 CPU_HWMON = {"coretemp": ("Package id",), "k10temp": ("Tdie", "Tctl"), "zenpower": ("Tdie", "Tctl"),
              "cpu_thermal": (), "cpu-thermal": (), "soc_thermal": (), "soc-thermal": ()}
+# DGX Spark: every zone's type is "acpitz"; the ACPI device name says what it measures (hottest E/P core per cluster)
+SPARK_CPU_ZONES = ("TS0E", "TS0P", "TS1E", "TS1P")
 CPU_THERMAL_ZONES = ("x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc-thermal", "soc_thermal", "cpu")
 
 
@@ -295,6 +320,9 @@ def find_cpu_temp_files(sysfs="/sys"):
     for z in zones:
         if _read(os.path.join(base, z, "type")) in CPU_THERMAL_ZONES:
             found.append(os.path.join(base, z, "temp"))
+    if not found:
+        found = [os.path.join(base, z, "temp") for z in zones
+                 if re.split(r"[.\\/]", _read(os.path.join(base, z, "device/path")))[-1] in SPARK_CPU_ZONES]
     return found[:4]
 
 
@@ -314,9 +342,17 @@ class LinuxHost:
         self.model, self.cores = parse_cpuinfo(_read(os.path.join(proc, "cpuinfo")))
         self.temp_files = find_cpu_temp_files(sysfs)
         self.max_clock = None
-        khz = num(_read(os.path.join(sysfs, "devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")))
-        if khz:
-            self.max_clock = round(khz / 1000.0)
+        # the fastest core's limit: on big.LITTLE CPUs cpu0 can be a slow core
+        khz = [num(_read(os.path.join(d, "cpufreq/cpuinfo_max_freq"))) for d in self._cpu_dirs()]
+        if any(khz):
+            self.max_clock = round(max(k for k in khz if k) / 1000.0)
+
+    def _cpu_dirs(self):
+        base = os.path.join(self.sysfs, "devices/system/cpu")
+        try:
+            return [os.path.join(base, c) for c in os.listdir(base) if re.match(r"^cpu\d+$", c)][:1024]
+        except OSError:
+            return []
 
     def cpu_usage(self):
         """(total %, [per-core %]) since the last call; None and [] on the first call."""
@@ -329,14 +365,9 @@ class LinuxHost:
 
     def clock(self):
         """Average current clock of all cores in MHz (cpufreq, else /proc/cpuinfo), or None."""
-        base = os.path.join(self.sysfs, "devices/system/cpu")
         vals = []
-        try:
-            cpus = [c for c in os.listdir(base) if re.match(r"^cpu\d+$", c)]
-        except OSError:
-            cpus = []
-        for c in cpus[:1024]:
-            v = num(_read(os.path.join(base, c, "cpufreq/scaling_cur_freq")))
+        for d in self._cpu_dirs():
+            v = num(_read(os.path.join(d, "cpufreq/scaling_cur_freq")))
             if v:
                 vals.append(v / 1000.0)
         if not vals:
@@ -436,7 +467,21 @@ def parse_gpu_row(line):
         "temp": num(p[6]), "power": num(p[7]), "power_limit": num(p[8]),
         "fan": num(p[9]), "clock_gr": num(p[10]), "clock_mem": num(p[11]),
         "bus": ("PCIe GEN %s@%sx" % (p[12], p[13])) if num(p[12]) else None,
+        "unified": no_own_memory(line),
     }
+
+
+def no_own_memory(line):
+    """True if a GPU_FIELDS row says memory reporting is not supported, which is what GPUs without memory of
+    their own answer (GB10 in the DGX Spark). Errors such as "[Unknown Error]" don't count."""
+    p = [x.strip().strip("[]").upper() for x in line.split(",")]
+    return len(p) >= 14 and all(v in ("N/A", "NOT SUPPORTED") for v in p[4:6])
+
+
+def use_unified_memory(gpu, host):
+    """Fill in a GPU that shares the system's memory with the machine's own numbers (everything in use, CPU and GPU)."""
+    gpu.update(mem_used=host.get("mem_used"), mem_total=host.get("mem_total"), unified_total=host.get("mem_total"),
+               bus="Unified memory")
 
 
 class DmonParser:
@@ -521,9 +566,11 @@ class Nvidia:
 
     def collect(self):
         now = time.time()
-        gpus, by_uuid = [], {}
+        gpus, by_uuid, unified = [], {}, []
         for row in self._gpu_rows():
             g = dict(row)
+            if g.pop("unified"):
+                unified.append(g)
             by_uuid[g.pop("uuid")] = g["index"]
             t, d = self.dmon.get(g["index"]) or (0, {})
             if now - t > 5:
@@ -550,6 +597,8 @@ class Nvidia:
         self.host.prune(seen)
         procs.sort(key=lambda x: (x["dev"] if x["dev"] is not None else 99, -(x["gpu_mem"] or 0)))
         host, cpu = self.host.sample()
+        if len(unified) == 1:       # with several, the same memory would be counted more than once
+            use_unified_memory(unified[0], host)
         return {"kind": "nvidia", "host": host, "cpu": cpu, "gpus": gpus, "procs": procs}
 
 
@@ -704,7 +753,8 @@ class Demo:
             "applemax": ("Apple M5 Max", 16, 16, None, None, None),
             "nas": ("Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz", 8, 16, 3200, 5100, 38),
             "invoke": ("AMD Ryzen 9 7950X 16-Core Processor", 16, 32, 4500, 5881, 45),
-            "apple": ("Apple M5 Ultra", 32, 32, None, None, None)}
+            "apple": ("Apple M5 Ultra", 32, 32, None, None, None),
+            "spark": ("10x Cortex-X925 + 10x Cortex-A725", None, 20, 2800, 3900, 44)}
 
     def __init__(self, mode):
         self.mode = mode
@@ -740,6 +790,16 @@ class Demo:
                               "pcie_rx": round(120 + 80 * math.sin(t)), "pcie_tx": 64.0}],
                     "procs": [{"pid": 18342, "user": "llm", "dev": 0, "type": "Compute", "gpu_mem": int(56.4 * GiB), "cpu": 22.0,
                                "host_mem": int(9.1 * GiB), "command": "VLLM::EngineCore"}]}
+        if self.mode == "spark":
+            util = max(0, min(100, 70 + 25 * math.sin(t / 5) + random.uniform(-5, 5)))
+            host = {"cpu": 6.0 + random.uniform(-2, 2), "mem_used": int((98.4 + math.sin(t / 9)) * GiB), "mem_total": int(121.7 * GiB)}
+            gpu = {"index": 0, "name": "NVIDIA GB10", "util": round(util), "temp": 46 + int(util / 5),
+                   "power": round(12 + util * 0.7, 1), "power_limit": None, "fan": None, "clock_gr": 2418, "clock_mem": None,
+                   "pcie_rx": None, "pcie_tx": None}
+            use_unified_memory(gpu, host)
+            return {"kind": "nvidia", "host": host, "gpus": [gpu],
+                    "procs": [{"pid": 7731, "user": "llm", "dev": 0, "type": "Compute", "gpu_mem": int(91.2 * GiB), "cpu": 34.0,
+                               "host_mem": int(3.9 * GiB), "command": "VLLM::EngineCore"}]}
         if self.mode == "applemax":
             util = max(0, min(100, 20 + 25 * math.sin(t / 4) + random.uniform(-5, 5)))
             return {"kind": "apple", "host": {"cpu": 11.0 + random.uniform(-2, 2), "mem_used": int(31.5 * GiB), "mem_total": 36 * GiB},
@@ -1322,6 +1382,9 @@ def demo_services(mode):
         return [{"kind": "vllm", "name": "vLLM", "port": 8000, "models": ["qwen3.8-27b"], "running": 1, "queued": 0,
                  "tps": round(28 + 6 * math.sin(t / 3), 1), "prefill_tps": round(410 + 120 * math.sin(t / 5), 1),
                  "kv_cache": round(0.22 + 0.08 * math.sin(t / 9), 3), "ttft_p50": 0.21, "ttft_p95": 0.48}]
+    if mode == "spark":
+        return [{"kind": "vllm", "name": "vLLM", "port": 8000, "models": ["qwen4-35b"], "running": 1, "queued": 0,
+                 "tps": round(44 + 8 * math.sin(time.time() / 4), 1)}]
     if mode == "applemax":
         return [{"kind": "llamacpp", "name": "llama.cpp", "port": 8001, "models": ["gemma4-12b"], "running": 1},
                 {"kind": "llamacpp", "name": "llama.cpp", "port": 8002, "models": ["qwen3-1.7b"], "running": 0},
@@ -1563,6 +1626,7 @@ DEMO_FLEET = [  # target, hostname, demo mode
     ("10.0.0.30", "gpu-rig", "nvidia4"),
     ("10.0.0.31", "vllm-node", "nvidia1"),
     ("10.0.0.32", "image-gen", "invoke"),
+    ("10.0.0.33", "dgx-spark", "spark"),
     ("10.0.0.40", "mac-studio-ultra", "apple"),
     ("10.0.0.41", "mac-studio-max", "applemax"),
     ("10.0.0.10", "nas", "nas"),
@@ -2273,8 +2337,8 @@ def prometheus(snaps):
         for gp in _dicts(snap.get("gpus")):
             L = _lbl(gpu=gp.get("index"), name=gp.get("name"), **M)
             add("gpu_utilization_percent", "GPU utilization", L, gp.get("util"))
-            add("gpu_memory_used_bytes", "GPU memory used (Apple: GPU-allocated)", L, gp.get("mem_used"))
-            add("gpu_memory_total_bytes", "GPU memory total (Apple: wired limit)", L, gp.get("mem_total"))
+            add("gpu_memory_used_bytes", "GPU memory used (Apple: GPU-allocated; unified-memory NVIDIA: all system memory in use)", L, gp.get("mem_used"))
+            add("gpu_memory_total_bytes", "GPU memory total (Apple: wired limit; unified-memory NVIDIA: system memory)", L, gp.get("mem_total"))
             add("gpu_power_watts", "GPU power draw", L, gp.get("power"))
             add("gpu_power_limit_watts", "GPU power limit", L, gp.get("power_limit"))
             add("gpu_temperature_celsius", "GPU temperature", L, gp.get("temp"))
@@ -2617,7 +2681,7 @@ def main():
     ap.add_argument("--state-dir", default="", help="where the hub keeps its SSH key, machine list and history")
     ap.add_argument("--ssh-user", default="", help="default SSH user (or GPUWATCH_SSH_USER)")
     ap.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--demo", choices=["nvidia4", "nvidia1", "apple", "applemax", "invoke", "nas"],
+    ap.add_argument("--demo", choices=["nvidia4", "nvidia1", "apple", "applemax", "invoke", "nas", "spark"],
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
 

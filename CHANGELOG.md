@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+### Added
+- **DGX Spark (GB10) support.** Its GPU shares the system's memory and `nvidia-smi` answers `[N/A]` for memory used and total, which left the memory bar empty and counted the machine as 0 GB in `/api/summary`, Home Assistant and the fleet totals. Such a GPU now shows the machine's unified memory, labelled `UNIFIED MEM`: everything in use by CPU and GPU, from `/proc/meminfo`. The demo fleet has one.
+- CPU names on ARM machines, whose `/proc/cpuinfo` has only part numbers (a Spark shows `10x Cortex-X925 + 10x Cortex-A725`), and the Spark's CPU temperature (its hottest core).
+
+### Fixed
+- The maximum CPU clock was read from the first core, which is a slow one on some CPUs with mixed cores. It is now the fastest core's.
+
+### Security
+- The image installs Alpine's current security updates when it is built, which the base image can lag behind (krb5 CVE-2026-155441, busybox, sqlite).
+
 ## 2.1.1
 
 ### Changed

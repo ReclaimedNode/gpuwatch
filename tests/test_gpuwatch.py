@@ -68,6 +68,12 @@ class NvidiaParsing(unittest.TestCase):
         for line in ("", "garbage", "x, a, b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11", "0, too, short"):
             self.assertIsNone(gw.parse_gpu_row(line))
 
+    def test_unified_memory_rows(self):
+        row = "0, NVIDIA GB10, GPU-1, 42, %s, %s, 51, 38.20, [N/A], [N/A], 2400, [N/A], 1, 1"
+        for a, b, want in (("[N/A]", "[N/A]", True), ("[Not Supported]", "[Not Supported]", True),
+                           ("[Unknown Error]", "[Unknown Error]", False), ("0", "[N/A]", False), ("1024", "8192", False)):
+            self.assertIs(gw.parse_gpu_row(row % (a, b))["unified"], want, (a, b))
+
     def test_dmon_new_columns(self):
         p = gw.DmonParser()
         self.assertIsNone(p.feed("# gpu     sm    mem    enc    dec    jpg    ofa  rxpci  txpci"))
@@ -126,6 +132,29 @@ class NvidiaCollector(unittest.TestCase):
             self.assertTrue(nv.gstream.ok and nv.dstream.ok)
         finally:
             nv.close()
+
+    def test_unified_memory_machine(self):
+        with mock.patch.dict(os.environ, {"FAKE_SMI_SPARK": "1"}):
+            nv = gw.Nvidia(0.3)
+            try:
+                snap = self._collect(nv, lambda s: s["gpus"])
+            finally:
+                nv.close()
+        g, host = snap["gpus"][0], snap["host"]
+        self.assertEqual((g["name"], g["bus"], g["util"], g["power_limit"]), ("NVIDIA GB10", "Unified memory", 42.0, None))
+        self.assertGreater(g["mem_total"], 0)
+        self.assertEqual((g["mem_used"], g["mem_total"], g["unified_total"]), (host["mem_used"], host["mem_total"], host["mem_total"]))
+        self.assertNotIn("unified", g)
+        self.assertEqual([(p["dev"], p["gpu_mem"]) for p in snap["procs"]], [(0, 90000 * gw.MiB)])
+        self.assertEqual(gw.summary_one("spark", snap, None)["mem_total_gb"], round(host["mem_total"] / gw.GiB, 1))
+
+    def test_ordinary_gpus_have_no_unified_memory(self):
+        nv = gw.Nvidia(0.3)
+        try:
+            snap = self._collect(nv, lambda s: len(s["gpus"]) == 2)
+        finally:
+            nv.close()
+        self.assertEqual([("unified_total" in g, g["mem_total"]) for g in snap["gpus"]], [(False, 24576 * gw.MiB)] * 2)
 
     def test_falls_back_when_looping_is_unsupported(self):
         with mock.patch.dict(os.environ, {"FAKE_SMI_NOLOOP": "1"}):
@@ -273,6 +302,23 @@ class CpuStats(unittest.TestCase):
         self.assertEqual(gw.parse_cpuinfo(self.CPUINFO), ("AMD Ryzen 9 7950X 16-Core Processor", 1))
         self.assertEqual(gw.parse_cpuinfo("Hardware\t: BCM2835\nModel\t: Raspberry Pi 4 Model B\n"), ("BCM2835", None))
         self.assertEqual(gw.parse_cpuinfo(""), (None, None))
+
+    def test_cpuinfo_arm(self):
+        core = "processor\t: %d\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU part\t: %s\n\n"
+        spark = "".join(core % (i, "0xd85" if i % 10 >= 5 else "0xd87") for i in range(20))
+        self.assertEqual(gw.parse_cpuinfo(spark), ("10x Cortex-X925 + 10x Cortex-A725", None))
+        self.assertEqual(gw.parse_cpuinfo(spark + core % (20, "0xfff")), (None, None))
+
+    def test_spark_temperature_and_clock(self):
+        for i, (name, v) in enumerate((("TSOC", 90000), ("TS0E", 50000), ("TS0P", 61000), ("TS1E", 51000), ("TS1P", 63500), ("TGPU", 88000))):
+            z = "sys/class/thermal/thermal_zone%d/" % i
+            self.put(z + "type", "acpitz\n")
+            self.put(z + "device/path", "\\_SB_.%s\n" % name)
+            self.put(z + "temp", "%d\n" % v)
+        self.put("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "2808000\n")
+        self.put("sys/devices/system/cpu/cpu5/cpufreq/cpuinfo_max_freq", "3900000\n")
+        h = gw.LinuxHost(self.proc, self.sys)
+        self.assertEqual((h.temp(), h.max_clock), (63.5, 3900))
 
     def test_temperature_sensors(self):
         self.assertEqual(gw.find_cpu_temp_files(self.sys), [])
@@ -780,7 +826,7 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(self.get("/proxy/10.0.0.10/secrets")[0], 404)
         st, one = self.get("/api/summary/nas")
         self.assertEqual((st, one["status"]), (200, "online"))
-        self.assertEqual(self.get("/api/summary")[1]["machines"], 6)
+        self.assertEqual(self.get("/api/summary")[1]["machines"], 7)
         self.assertIn(b"gpuwatch_gpu_encoder_utilization_percent", self.get("/metrics")[1])
 
     def test_host_key_can_be_forgotten(self):
