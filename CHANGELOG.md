@@ -9,6 +9,9 @@
 ### Fixed
 - The maximum CPU clock was read from the first core, which is a slow one on some CPUs with mixed cores. It is now the fastest core's.
 
+### Security
+- The image installs Alpine's current security updates when it is built, which the base image can lag behind (krb5 CVE-2026-155441, busybox, sqlite).
+
 ## 2.1.1
 
 ### Changed

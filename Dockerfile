@@ -1,7 +1,9 @@
 # gpuwatch hub: agentless, nvtop-style GPU dashboard (collects over SSH)
 FROM python:3.12-alpine
 
-RUN apk add --no-cache openssh-client su-exec \
+# the base image can lag behind Alpine's security fixes
+RUN apk upgrade --no-cache \
+ && apk add --no-cache openssh-client su-exec \
  && mkdir -p /app /data
 
 WORKDIR /app
