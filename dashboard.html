@@ -54,6 +54,8 @@
   .chip.busy .dot{background:var(--green);box-shadow:0 0 6px var(--green)}
   .chip.lock b{color:var(--yellow)}
   .chip.proc b{color:var(--mag)}
+  .chip.warn b{color:var(--yellow)} .chip.warn .dot{background:var(--yellow)}
+  .chip.crit b{color:var(--red)} .chip.crit .dot{background:var(--red)}
   .totals{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:center;padding:10px 26px 4px;font-size:12px}
   .totals .t{display:flex;flex-direction:column;gap:2px}
   .totals .t span:first-child{color:var(--dim);font-size:11px;letter-spacing:.04em}
@@ -326,7 +328,9 @@
     const h = j.host || {};
     const o = {kind: strOr(j.kind, 20), hostname: strOr(j.hostname, 80), error: strOr(j.error, 300), power_metrics: !!j.power_metrics,
                energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
-               host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total)}};
+               host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total),
+                      swap_used: numOr(h.swap_used), swap_total: numOr(h.swap_total), stall: numOr(h.mem_stall),
+                      pressure: ['normal', 'warning', 'critical'].includes(h.mem_pressure) ? h.mem_pressure : null}};
     const c = (j.cpu && typeof j.cpu === 'object') ? j.cpu : null;
     o.cpu = c && {model: strOr(c.model, 80), cores: intOr(c.cores, null), threads: intOr(c.threads, null),
       p_cores: intOr(c.p_cores, null), e_cores: intOr(c.e_cores, null),
@@ -352,7 +356,7 @@
       models: (Array.isArray(s.models) ? s.models : []).slice(0, 50).map(x => strOr(x, 200)),
       loaded: (Array.isArray(s.loaded) ? s.loaded : []).slice(0, 50).map(x => strOr(x, 200)),
       running: numOr(s.running), queued: numOr(s.queued), tps: numOr(s.tps),
-      busy: !!s.busy, auth: !!s.auth, pinned: !!s.pinned, cameras: intOr(s.cameras, null), fps: numOr(s.fps),
+      busy: !!s.busy, no_metrics: !!s.no_metrics, auth: !!s.auth, pinned: !!s.pinned, cameras: intOr(s.cameras, null), fps: numOr(s.fps),
       prefill_tps: numOr(s.prefill_tps), kv_cache: numOr(s.kv_cache), ttft_p50: numOr(s.ttft_p50), ttft_p95: numOr(s.ttft_p95)}));
     return o;
   }
@@ -515,6 +519,9 @@
   // what the memory bar measures: an NVIDIA GPU without its own memory (DGX Spark) reports the system's
   const isUnified = j => j.kind === 'nvidia' && (j.gpus || []).some(g => g.unified_total != null);
   const memLabel = (j, own) => j.kind === 'apple' ? 'GPU MEM (wired)' : isUnified(j) ? 'UNIFIED MEM' : own || 'VRAM';
+  // swap and memory pressure of a machine
+  const swapTxt = ho => ho.swap_used == null ? 'N/A' : ho.swap_total ? `${gi1(ho.swap_used)} / ${gi1(ho.swap_total)}` : 'none';
+  const pressCls = ho => ho.pressure === 'critical' ? 'r' : ho.pressure === 'warning' ? 'y' : 'g';
   function devLines(g, kind){
     const bw = v => v == null ? 'N/A' : v >= 1000 ? (v / 1000).toFixed(2) + ' GB/s' : Math.round(v) + ' MB/s';
     const L1 = `<span class="c">Device ${esc(g.index)}</span> [${esc(g.name)}]` + (g.bus ? ` <span class="m">${esc(g.bus)}</span>` : '') +
@@ -565,6 +572,9 @@
     const L3 = `<span class="c">CPU</span>[${tbar((c.util || 0) / 100, 22, c.util == null ? 'N/A' : Math.round(c.util) + '%', 'g')}] ` +
                `<span class="c">RAM</span>[${tbar(memFrac, 32, `${gi(ho.mem_used)}/${gi(ho.mem_total)}`, 'g')}]`;
     const out = [L1, L2, L3];
+    if (ho.swap_used != null || ho.pressure) out.push(`<span class="c">SWAP</span> ${pad(swapTxt(ho), 18)} <span class="c">MEMORY PRESSURE</span> ` +
+      (ho.pressure ? `<span class="${pressCls(ho)}">${ho.pressure}</span>` : 'N/A') +
+      (ho.stall ? ` <span class="d">${ho.stall.toFixed(1)}% of the last 10 s spent waiting for memory</span>` : ''));
     const per = c.per_core, n = per.length;
     if (n) {
       // as many 18-character columns as fit across the card (at least 4), so big CPUs take fewer rows
@@ -673,6 +683,7 @@
   }
   function serviceChips(j){
     const out = [];
+    const ho = j.host || {};
     for (const s of j.services || []) {
       const port = s.port ? `<i>:${s.port}</i>` : '';
       const n = v => v == null ? null : Math.round(v);
@@ -699,6 +710,7 @@
         if (s.running != null) parts.push(`${n(s.running)} running`);
         if (s.queued) parts.push(`${n(s.queued)} queued`);
         if (s.tps) parts.push(`${s.tps} tok/s`);
+        if (s.no_metrics) parts.push('<i>start it with --metrics for live numbers</i>');
         if ((s.running || 0) > 0) cls += ' busy';
         body = `${m} ${port}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
         cls += '" title="' + esc(models.join(', '));
@@ -720,6 +732,8 @@
       const sz = p ? (p.gpu_mem != null ? p.gpu_mem : p.host_mem) : 0;
       if (p && sz > 1073741824) out.push(`<span class="chip proc" title="${esc(p.command)}"><b>process</b>${esc(shortCmd(p.command))} <i>· ${gi1(sz)}</i></span>`);
     }
+    if (ho.pressure === 'warning' || ho.pressure === 'critical')
+      out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
   }
 
@@ -1143,7 +1157,7 @@
     tag.textContent = gpus.length ? (apple ? gpus[0].name.replace(/^Apple /, '') : (gpus.length > 1 ? gpus.length + '× ' : '') + [...new Set(gpus.map(g => g.name.replace(/^NVIDIA /, '')))].join(' + ')) : 'no GPU';
 
     // throughput history for the sparkline
-    const llm = svcs.filter(s => ['vllm', 'tensorfold', 'llamacpp', 'ollama', 'openai'].includes(s.kind));
+    const llm = svcs.filter(s => ['vllm', 'tensorfold', 'mlxserve', 'llamacpp', 'ollama', 'openai'].includes(s.kind));
     const tps = llm.reduce((a, s) => a + (s.tps || 0), 0), pre = llm.reduce((a, s) => a + (s.prefill_tps || 0), 0);
     const p50 = llm.map(s => s.ttft_p50).filter(v => v != null), p95 = llm.map(s => s.ttft_p95).filter(v => v != null);
     const reported = llm.some(s => s.tps != null);
@@ -1165,6 +1179,7 @@
       if (s.kv_cache != null) add('KV cache', Math.round(s.kv_cache * 100) + '%');
       if (s.cameras != null) add('Cameras · fps', esc(s.cameras) + ' · ' + (s.fps == null ? '–' : esc(s.fps)));
       if (s.auth) add('Status', 'API key needed');
+      if (s.no_metrics) add('Live numbers', 'needs --metrics');
       return rows.join('');
     }).join('') || `<div class="h"><span>No services detected</span><b></b></div>`;
 
@@ -1184,7 +1199,8 @@
           </div>
           <div class="wc"><div class="gt ct"><div class="gh">▦ CPU <span class="nm" data-k="cnm"></span><span class="tmp" data-k="ctmp"></span></div>${ring(null)}<div class="meters" data-k="cmeters"></div></div>
             <div class="cores" data-k="cores"></div></div>
-          <div class="wc stat"><span class="lab">RAM</span><div data-k="ram"></div><div class="pbar"><i data-k="rambar"></i></div></div>
+          <div class="wc stat"><span class="lab">RAM</span><div data-k="ram"></div><div class="pbar"><i data-k="rambar"></i></div>
+            <div class="prow" style="margin-top:8px"><span>SWAP</span><span data-k="swap"></span></div><div class="prow"><span>PRESSURE</span><span data-k="press"></span></div></div>
           <div class="wc"><span class="lab">Serving</span><div class="svl" data-k="svl"></div></div>
         </div>
         <div class="gpanel"><div class="lab">GPU${gpus.length > 1 ? 's' : ''}</div>
@@ -1238,6 +1254,8 @@
     setHTML(r.cores, (c.per_core || []).map((v, i) => `<i title="core ${i}: ${v == null ? 'N/A' : Math.round(v) + '%'}"><b style="height:${Math.max(0, Math.min(100, v || 0)).toFixed(0)}%"></b></i>`).join(''));
     setHTML(r.ram, `<b>${ho.mem_used == null ? 'N/A' : (ho.mem_used / 1073741824).toFixed(1)}</b><small>/ ${ho.mem_total ? (ho.mem_total / 1073741824).toFixed(1) : '?'} GiB</small>`);
     setW(r.rambar, pct(ho.mem_used, ho.mem_total));
+    r.rambar.parentElement.className = 'pbar' + (ho.pressure === 'critical' ? ' r' : ho.pressure === 'warning' ? ' w' : '');
+    setText(r.swap, swapTxt(ho)); setText(r.press, ho.pressure || 'N/A');
     setHTML(r.svl, svcRows);
     gpus.forEach((g, i) => {
       const t = r.tiles[i]; if (!t) return;

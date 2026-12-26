@@ -354,6 +354,34 @@ class CpuStats(unittest.TestCase):
                           "clock_max": 5700, "temp": 48.5})
         self.assertTrue(cpu["model"].startswith("AMD Ryzen"))
 
+    def test_memory_pressure(self):
+        h = gw.LinuxHost(self.proc, self.sys)
+        self.assertEqual(h.pressure(), gw.NO_PRESSURE)                      # an old kernel that reports neither
+        self.put("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapCached: 5 kB\nSwapTotal: 400 kB\nSwapFree: 100 kB\n")
+        for some, full, want in (("0.00", "0.00", "normal"), ("12.50", "3.00", "warning"), ("40.00", "22.00", "critical")):
+            self.put("proc/pressure/memory", "some avg10=%s avg60=0.00 avg300=0.00 total=1\nfull avg10=%s avg60=0.00 avg300=0.00 total=1\n" % (some, full))
+            host, _ = h.sample()
+            self.assertEqual((host["swap_used"], host["swap_total"], host["mem_pressure"], host["mem_stall"]),
+                             (300 * 1024, 400 * 1024, want, float(some)))
+        mac = "vm.swapusage: total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)\nkern.memorystatus_vm_pressure_level: %d\n"
+        got = gw.parse_mac_memory(mac % 4)
+        self.assertEqual((got["swap_used"], got["swap_total"], got["mem_pressure"]), (int(1024.5 * gw.MiB), 2048 * gw.MiB, "critical"))
+        self.assertEqual(gw.parse_mac_memory(mac.replace(".", ",").replace("vm,", "vm.") % 1)["swap_total"], 2048 * gw.MiB)
+        self.assertEqual(gw.parse_mac_memory(""), gw.NO_PRESSURE)
+
+        snap = gw.Demo("nas").collect()
+        snap.update(hostname="nas", ts=time.time())
+        snap["host"].update(got)
+        text = gw.prometheus([("10.0.0.10", snap, None)]).decode()
+        self.assertIn('gpuwatch_host_memory_pressure_level{target="10.0.0.10",host="nas"} 2', text)
+        self.assertIn("gpuwatch_host_swap_used_bytes{", text)
+        one = gw.summary_one("10.0.0.10", snap, None)
+        self.assertEqual((one["swap_used_gb"], one["mem_pressure"]), (1.0, "critical"))
+        snap["host"].update(mem_pressure=["junk"], swap_used="junk")
+        one = gw.summary_one("10.0.0.10", snap, None)
+        self.assertEqual((one["swap_used_gb"], one["mem_pressure"]), (None, None))
+        self.assertNotIn("host_memory_pressure_level", gw.prometheus([("10.0.0.10", snap, None)]).decode())
+
     def test_clock_falls_back_to_cpuinfo(self):
         self.assertEqual(gw.LinuxHost(self.proc, self.sys).clock(), 4000)
 
@@ -538,6 +566,7 @@ class ServiceIdentity(unittest.TestCase):
         s = gw.Services.__new__(gw.Services)          # no background thread: the test drives each pass
         s.pins, s.lock, s.found, s.fails = [], threading.Lock(), found, {}
         s.counters, s.ttft_hist, s.down, s.refreshed, s.last_full = {}, {}, {}, {}, time.time()
+        s.prefill, s.pending, s.ports = {}, {}, {f["port"] for f in found}
         for f in found:
             s.refreshed[f["_base"]] = time.time()
         return s
@@ -615,6 +644,117 @@ tensorfold:time_to_first_token_seconds_bucket{le="+Inf"} 12
             got = s.snapshot()[0]
             self.assertTrue(45 < got["tps"] <= 50, got["tps"])
             self.assertEqual(got["prefill_tps"], 0.0)
+
+    def test_a_service_that_was_dropped_is_found_again_without_a_full_scan(self):
+        inv = FakeInvoke("7.0.0")
+        base = "http://127.0.0.1:%d" % inv.port
+        s = self.services([{"kind": "invokeai", "name": "InvokeAI", "port": inv.port, "version": "7.0.0", "_base": base}])
+        with mock.patch.object(gw, "KNOWN_PORTS", []), \
+                mock.patch.object(gw, "listening_ports", side_effect=lambda: {p: ("127.0.0.1", "") for p in ([9999, inv.port] if up else [9999])}):
+            up = True
+            s.ports.add(9999)
+            s._check_alive(); s._check_new()
+            self.assertEqual((inv.hits, s.pending), ([], {}))              # nothing new: nothing is probed
+            inv.stop()
+            up = False
+            for _ in range(gw.DROP_AFTER):
+                s._check_alive(); s._check_new()
+            self.assertEqual(s.snapshot(), [])
+            inv.version = "7.1.0"
+            inv.start()
+            up = True
+            try:
+                s._check_alive(); s._check_new()
+                got = s.snapshot()
+                self.assertEqual([(f["name"], f["version"], f["port"]) for f in got], [("InvokeAI", "7.1.0", inv.port)])
+                self.assertEqual((s.diag()["services"], s.pending), (1, {}))
+            finally:
+                inv.stop()
+
+    def test_a_new_port_is_retried_while_its_model_loads_and_then_given_up_on(self):
+        s, calls, answer = self.services([]), [], {"kind": "loading"}
+        s.pins = [{"name": "Big model", "url": "http://localhost:8123", "key": "k"}]
+
+        def ident(base, key=None, loose=False):
+            calls.append((base, key))
+            return dict(answer) if answer else None
+        clock = [1000.0]
+        with mock.patch.object(gw, "KNOWN_PORTS", []), mock.patch.object(gw, "identify", side_effect=ident), \
+                mock.patch.object(gw, "listening_ports", return_value={8123: ("127.0.0.1", ""), 22: ("127.0.0.1", ""), 50000: ("127.0.0.1", "")}), \
+                mock.patch("time.time", side_effect=lambda: clock[0]):
+            s._check_new(); s._check_new()
+            self.assertEqual(calls, [("http://localhost:8123", "k")])      # once, with the pin's key; not SSH or a high port
+            clock[0] += gw.RETRY_SECONDS[0]
+            answer = {"kind": "vllm", "models": ["m"]}
+            s._check_new()
+            self.assertEqual([(f["name"], f["pinned"]) for f in s.snapshot()], [("Big model", True)])
+            self.assertNotIn("_key", s.snapshot()[0])
+            s2, answer = self.services([]), None
+            calls.clear()
+            for _ in range(200):
+                s2._check_new()
+                clock[0] += gw.CHECK_SECONDS
+            self.assertEqual((len(calls), s2.pending), (1 + len(gw.RETRY_SECONDS), {}))
+
+    def test_a_server_that_is_still_loading_is_not_called_unknown(self):
+        with mock.patch.object(gw, "http_get", side_effect=lambda url, want_headers=False, **kw: (503, "") + (({},) if want_headers else ())):
+            self.assertEqual(gw.identify("http://h:1"), {"kind": "loading"})
+        s = gw.Services.__new__(gw.Services)
+        s.pins, s.lock, s.found, s.down, s.fails, s.refreshed = [], threading.Lock(), [], {}, {}, {}
+        with mock.patch.object(gw, "KNOWN_PORTS", []), mock.patch.object(gw, "identify", return_value={"kind": "loading"}), \
+                mock.patch.object(gw, "listening_ports", return_value={8000: ("127.0.0.1", "")}):
+            s._discover()
+        self.assertEqual((s.snapshot(), list(s.pending)), ([], [8000]))
+
+    MLX_METRICS = """# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running 1
+vllm:num_requests_waiting 2
+vllm:prompt_tokens_total 99999
+vllm:generation_tokens_total 500
+mlx_serve:generation_tokens_decoded_total %d
+mlx_serve:requests_prefilling %d
+mlx_serve:prefill_tokens_live %d
+vllm:time_to_first_token_seconds_bucket{le="0.5"} 7
+vllm:time_to_first_token_seconds_bucket{le="+Inf"} 12
+"""
+
+    def test_mlx_serve(self):
+        pages = {"/v1/models": (200, '{"data": [{"id": "DeepSeek-V4.1-Flash", "owned_by": "mlx-serve"}]}'),
+                 "/props": (200, '{"default_generation_settings": {}}'), "/api/ps": (200, '{"models": []}'),
+                 "/metrics": (503, "metrics not enabled (start with --metrics)")}
+
+        def get(url, want_headers=False, **kw):
+            r = pages.get(url[len("http://h:8001"):], (404, ""))
+            return r + ({},) if want_headers else r
+        with mock.patch.object(gw, "http_get", side_effect=get):
+            r = gw.identify("http://h:8001")
+            self.assertEqual((r["kind"], gw.service_label(r)), ("mlxserve", "mlx-serve"))
+            s = self.services([dict(r, name="mlx-serve", port=8001, _base="http://h:8001")])
+            s._poll()
+            got = s.snapshot()[0]
+            self.assertEqual((got["no_metrics"], got["running"], got["tps"]), (True, None, None))
+            clock = [1000.0]
+            with mock.patch("time.time", side_effect=lambda: clock[0]):
+                def poll(*vals):
+                    pages["/metrics"] = (200, self.MLX_METRICS % vals)
+                    clock[0] += 2
+                    s._poll()
+                    return s.snapshot()[0]
+                got = poll(1000, 1, 0)
+                self.assertEqual((got["no_metrics"], got["running"], got["queued"], got["prefill_tps"]), (False, 1, 2, 0.0))
+                self.assertEqual(poll(1000, 1, 8192)["prefill_tps"], 4096.0)
+                self.assertEqual(poll(1000, 1, 8192)["prefill_tps"], 2048.0)      # between two chunks: averaged, not zero
+                got = poll(1080, 0, 0)
+                self.assertEqual((got["tps"], got["prefill_tps"]), (40.0, 0.0))
+
+    def test_labels(self):
+        label = lambda **f: gw.service_label(dict({"kind": "openai", "models": []}, **f))
+        self.assertEqual(label(models=["mlx-community/Kokoro-82M-bf16", "mlx-community/parakeet-tdt-0.6b-v2"]), "Speech (mlx-audio)")
+        self.assertEqual(label(models=["/models/UI-TARS-1.5-7B-8bit", "mlx-community/whisper-large-v3-turbo"]), "MLX server")
+        self.assertEqual(label(models=["whisper-1"]), "Speech API")
+        self.assertEqual(label(models=["x"], owner="omlx"), "oMLX")
+        self.assertEqual(label(), "OpenAI API")
+        self.assertEqual(label(kind="vllm"), "vLLM")
 
     def test_what_each_kind_re_reads(self):
         pages = {"/identity": '<MediaContainer size="0" machineIdentifier="x" version="1.43.0.1234-abc"></MediaContainer>',

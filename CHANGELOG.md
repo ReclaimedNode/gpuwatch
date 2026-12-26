@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.0
+
+### Added
+- **Memory pressure and swap.** The expanded card and the detail window show swap use and whether the machine is short of memory (`normal`, `warning`, `critical`), and the overview card shows a chip as soon as it is. macOS reports the level itself; on Linux it comes from the kernel's pressure figures (`/proc/pressure/memory`): warning when some work spent 10% of the last 10 seconds waiting for memory, critical when all of it did. No root needed. In Home Assistant / MQTT and `/api/summary` as `swap_used_gb` and `mem_pressure`, in Prometheus as `host_swap_used_bytes`, `host_swap_total_bytes`, `host_memory_pressure_level` and `host_memory_stall_percent`.
+- **mlx-serve is recognised** instead of being labelled llama.cpp, with running and queued requests, prefill and decode tok/s and TTFT. It has to be started with `--metrics`; without it the dashboard says so.
+
+### Fixed
+- **A service could be missing for up to `GPUWATCH_RESCAN_HOURS`** if it was down for more than about 90 seconds, or started after the last full scan. The list of listening ports is now compared every 30 seconds and a port that is new gets probed, again after a while if its model is still loading. Ports that were already there are still left alone between full scans.
+- A vision or chat server that also lists a Whisper model (mlx-vlm does) was labelled as a speech server.
+
 ## 2.3.0
 
 ### Added
