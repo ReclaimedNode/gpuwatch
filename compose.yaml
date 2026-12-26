@@ -16,6 +16,9 @@ services:
       GPUWATCH_MQTT_HOST: ${GPUWATCH_MQTT_HOST:-}        # optional: MQTT broker for Home Assistant (README: Home Assistant)
       GPUWATCH_MQTT_USER: ${GPUWATCH_MQTT_USER:-}
       GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD:-}
+      GPUWATCH_NTFY_URL: ${GPUWATCH_NTFY_URL:-}          # optional: alerts on your phone, e.g. https://ntfy.sh/your-topic
+      GPUWATCH_NTFY_TOKEN: ${GPUWATCH_NTFY_TOKEN:-}
+      GPUWATCH_NTFY_CLICK: ${GPUWATCH_NTFY_CLICK:-}      # optional: page to open when an alert is tapped
     volumes:
       - ./data:/data        # SSH key, known_hosts, host list, password hash, sessions, 24 h history - keep it private and backed up
     read_only: true

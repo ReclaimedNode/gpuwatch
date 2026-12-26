@@ -18,6 +18,7 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
   /config                GET     machine list, pins, hub key
                          POST    {"hosts": [...], "pins": {...}} to save them
   /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
+  /ntfy-test             POST    send a test alert
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -51,7 +52,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -2004,6 +2005,7 @@ class Hub:
         self._apply([h for h in (norm_target(x) for x in hosts) if h])
         self.saved = {}
         self.mqtt = Mqtt.from_env(self)
+        self.alerts = Alerts.from_env(self)
         threading.Thread(target=self._maintain, daemon=True).start()
 
     def _apply(self, hosts):
@@ -2095,7 +2097,8 @@ class Hub:
         return {"mode": "hub", "hosts": self.hosts, "self": self.hostname, "version": VERSION,
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
                 "api_token": self.auth.api_token, "hub_ip": self.hub_ip,
-                "mqtt": self.mqtt.status() if self.mqtt else None}
+                "mqtt": self.mqtt.status() if self.mqtt else None,
+                "ntfy": self.alerts.status() if self.alerts else None}
 
     def snapshots(self):
         with self.lock:
@@ -2326,6 +2329,174 @@ class Mqtt:
             self.announced.pop(mid, None)
             self.avail.pop(mid, None)
         self._pub(self.prefix + "/fleet", json.dumps(summary_all(snaps)))
+
+
+# ----------------------------------------------------------------------------- alerts (ntfy)
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The ntfy token only ever goes to the server that was configured."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+class Alerts:
+    """Sends a push notification through ntfy when a machine needs attention, and another when it is over.
+
+    A problem has to last a while before it counts and has to stay away a while before it is over, so a
+    reboot, a short spike or a flapping value doesn't ring a phone. What happens in the same pass goes out
+    as one message. Only machine names and the reading are sent, never command lines or keys.
+    """
+
+    EVERY = 5                       # seconds between passes
+    CLEAR = 60                      # a problem is over after this long without it
+    CRITICAL = 10                   # critical memory pressure: the system is about to stop programs
+    WARNING = 120                   # memory pressure at warning level
+    HOT = 60                        # GPU at or over the temperature limit
+    COOLER = 5                      # degrees under the limit before it counts as cooled down
+
+    @classmethod
+    def from_env(cls, hub):
+        url = os.environ.get("GPUWATCH_NTFY_URL", "").strip()
+        return cls(hub, url) if url else None
+
+    def __init__(self, hub, url, start=True):
+        env = os.environ.get
+        self.hub = hub
+        u = urllib.parse.urlsplit(url)
+        base, _, self.topic = u.path.rstrip("/").rpartition("/")
+        ok = u.scheme in ("http", "https") and u.hostname and "@" not in u.netloc and re.match(r"^[-\w]{1,64}$", self.topic)
+        self.server = "%s://%s%s" % (u.scheme, u.netloc, base) if ok else None
+        self.error = None if ok else "GPUWATCH_NTFY_URL must look like https://ntfy.sh/your-topic"
+        self.token = env("GPUWATCH_NTFY_TOKEN", "").strip()
+        click = env("GPUWATCH_NTFY_CLICK", "").strip()
+        self.click = click if re.match(r"^https?://", click) else ""
+        self.offline = max(30.0, _env_float("GPUWATCH_ALERT_OFFLINE_SECONDS", 120))
+        self.hot = _env_float("GPUWATCH_ALERT_GPU_TEMP", 85)              # 0 = off
+        self.state, self.names = {}, {}
+        self.queue = deque(maxlen=20)     # messages that could not be sent yet
+        self.retry_at, self.sent = 0.0, None
+        self.opener = urllib.request.build_opener(NoRedirect)
+        if self.error:
+            sys.stderr.write("gpuwatch: %s\n" % self.error)
+        elif start:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def status(self):
+        # the topic is left out: on a public server, whoever knows it can read the alerts
+        return {"server": self.server, "error": self.error, "sent": self.sent, "waiting": len(self.queue)}
+
+    # --- sending
+    def send(self, title, message, priority=3, tags=()):
+        """Send one message now. Returns None, or what went wrong."""
+        if not self.server:
+            return self.error
+        body = {"topic": self.topic, "title": title, "message": message, "priority": priority, "tags": list(tags)}
+        if self.click:
+            body["click"] = self.click
+        headers = {"Content-Type": "application/json", "User-Agent": "gpuwatch/" + VERSION}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        try:
+            with self.opener.open(urllib.request.Request(self.server + "/", json.dumps(body).encode(), headers), timeout=10):
+                pass
+            self.error, self.sent = None, time.time()
+        except urllib.error.HTTPError as e:
+            self.error = {401: "not authorized: check GPUWATCH_NTFY_TOKEN", 403: "not allowed to publish to this topic",
+                          429: "too many messages, try again later"}.get(e.code, "the server answered HTTP %d" % e.code)
+        except Exception as e:
+            self.error = str(getattr(e, "reason", None) or e)[:200] or e.__class__.__name__
+        return self.error
+
+    def _flush(self, now):
+        while self.queue and now >= self.retry_at:
+            before = self.error
+            if self.send(*self.queue[0]):
+                self.retry_at = now + 60
+                if self.error != before:
+                    sys.stderr.write("gpuwatch: ntfy: %s\n" % self.error)
+                return
+            self.queue.popleft()
+
+    # --- deciding
+    def _changed(self, key, bad, good, now, hold, clear):
+        """"on" when `bad` has lasted `hold` seconds, "off" when `good` has lasted `clear` after that, else None."""
+        st = self.state.setdefault(key, {"on": False, "bad": None, "good": None})
+        for k, v in (("bad", bad), ("good", good)):
+            st[k] = (now if st[k] is None else st[k]) if v else None
+        if not st["on"] and bad and now - st["bad"] >= hold:
+            st["on"] = True
+            return "on"
+        if st["on"] and good and now - st["good"] >= clear:
+            st["on"] = False
+            return "off"
+        return None
+
+    def check(self, snaps, now):
+        """Look at every machine once. Returns [(is a problem, title, detail, tag)] for what just changed."""
+        out, seen = [], set()
+        for target, snap, err in snaps:
+            seen.add(target)
+            if snap and snap.get("hostname"):
+                self.names[target] = str(snap["hostname"])[:80]
+            name = self.names.get(target, target)
+            ch = self._changed((target, "offline"), not snap, bool(snap), now, self.offline, 30)
+            if ch == "on":
+                out.append((True, "%s is offline" % name, str(err or "no data")[:200], "red_circle"))
+            elif ch == "off":
+                out.append((False, "%s is back online" % name, "It is reporting again.", "white_check_mark"))
+            if not snap:
+                continue
+            ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
+            level = PRESSURE_LEVELS.get(str(ho.get("mem_pressure")))
+            if level is not None:
+                swap = fnum(ho.get("swap_used"))
+                detail = "Memory pressure is %s%s." % (ho["mem_pressure"], ", %.1f GB of swap in use" % (swap / GiB) if swap else "")
+                crit = self._changed((target, "critical"), level == 2, level == 0, now, self.CRITICAL, self.CLEAR)
+                if crit == "on":              # the warning stage is covered by this message
+                    self.state.setdefault((target, "warning"), {"on": True, "bad": None, "good": None})["on"] = True
+                warn = self._changed((target, "warning"), level >= 1, level == 0, now, self.WARNING, self.CLEAR)
+                if crit == "on":
+                    out.append((True, "%s is almost out of memory" % name, detail + " The system may stop programs.", "rotating_light"))
+                elif warn == "on":
+                    out.append((True, "%s is short of memory" % name, detail, "warning"))
+                elif "off" in (crit, warn):
+                    out.append((False, "%s has enough memory again" % name, detail, "white_check_mark"))
+            temps = [(fnum(g.get("temp")), g.get("index")) for g in _dicts(snap.get("gpus")) if fnum(g.get("temp")) is not None]
+            if temps and self.hot > 0:
+                t, idx = max(temps, key=lambda x: x[0])
+                ch = self._changed((target, "hot"), t >= self.hot, t <= self.hot - self.COOLER, now, self.HOT, self.CLEAR)
+                which = "GPU %s" % idx if len(temps) > 1 else "The GPU"
+                if ch == "on":
+                    out.append((True, "%s: GPU at %d°C" % (name, round(t)), "%s has been at %d°C or more for a minute." % (which, round(self.hot)), "fire"))
+                elif ch == "off":
+                    out.append((False, "%s: GPU cooled down" % name, "The hottest GPU is at %d°C." % round(t), "white_check_mark"))
+        self.state = {k: v for k, v in self.state.items() if k[0] in seen}      # forget removed machines
+        self.names = {k: v for k, v in self.names.items() if k in seen}
+        return out
+
+    @staticmethod
+    def message(events):
+        """One pass worth of changes -> (title, message, priority, tags)."""
+        bad = [e for e in events if e[0]]
+        prio = 4 if bad else 3
+        if len(events) == 1:
+            _, title, detail, tag = events[0]
+            return title, detail, prio, (tag,)
+        title = "%d machine alerts" % len(bad) if len(bad) > 1 else bad[0][1] if bad else "%d alerts cleared" % len(events)
+        return title, "\n".join("%s: %s" % (t, d) for _, t, d, _ in events), prio, ((bad or events)[0][3],)
+
+    def _run(self):
+        while True:
+            time.sleep(self.EVERY)
+            try:
+                now = time.monotonic()
+                events = self.check(self.hub.snapshots(), now)
+                if events:
+                    self.queue.append(self.message(events))
+                self._flush(now)
+            except Exception as e:
+                sys.stderr.write("gpuwatch: alerts: %s\n" % e)
 
 
 # ----------------------------------------------------------------------------- authentication
@@ -2789,12 +2960,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True},
                        headers={"Set-Cookie": "gw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
-        if path not in ("/config", "/hostkey"):
+        if path not in ("/config", "/hostkey", "/ntfy-test"):
             self._send(404, {"error": "not found"})
             return
         # changes need: a valid session, our custom header (forces CORS preflight, which we never allow) and same origin
         if not self._authed() or self.headers.get("X-Gpuwatch") != "1" or not self._same_origin():
             self._send(403, {"error": "forbidden"})
+            return
+        if path == "/ntfy-test":
+            err = a.alerts.send("gpuwatch test", "Alerts from gpuwatch will arrive here.", 3, ("bell",)) if a.alerts else "GPUWATCH_NTFY_URL is not set"
+            self._send(200, {"ok": not err, "error": err})
             return
         try:
             body = self._json_body()

@@ -50,6 +50,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 - **Fleet totals:** machines online, GPUs, total GPU memory, power, requests and tok/s.
 - **Drag to reorder** machines, collapse or expand cards, and a compact mode.
 - **Home Assistant** over MQTT, with discovery: every machine shows up as a device with its sensors, ready for automations and alerts.
+- **Alerts on your phone** through [ntfy](https://ntfy.sh): machine offline, short of memory, GPU too hot. No broker needed.
 - **Prometheus** `/metrics` and a flat JSON `/api/summary` for Homepage-style widgets.
 - **Locked down:** login, CSRF protection, hash-pinned CSP, restricted SSH keys, non-root read-only container, and secrets redacted on the machine. See [SECURITY.md](SECURITY.md).
 
@@ -109,6 +110,11 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_MQTT_PREFIX` | `gpuwatch` | topic prefix |
 | `GPUWATCH_MQTT_DISCOVERY` | `homeassistant` | Home Assistant discovery prefix; `off` to publish states only |
 | `GPUWATCH_MQTT_INTERVAL` | `10` | seconds between state updates |
+| `GPUWATCH_NTFY_URL` | off | ntfy topic to send alerts to, e.g. `https://ntfy.sh/your-topic` (see [Alerts](#alerts-ntfy)) |
+| `GPUWATCH_NTFY_TOKEN` | none | ntfy access token, if the topic needs one |
+| `GPUWATCH_NTFY_CLICK` | none | page to open when an alert is tapped, e.g. this dashboard's address |
+| `GPUWATCH_ALERT_OFFLINE_SECONDS` | `120` | how long a machine must be silent before it counts as offline (at least 30) |
+| `GPUWATCH_ALERT_GPU_TEMP` | `85` | GPU temperature in °C that triggers an alert after a minute; `0` = off |
 
 Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in its environment; not the hub container):
 
@@ -118,6 +124,21 @@ Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in
 | `GPUWATCH_SKIP_PORTS` | none | extra comma-separated ports never probed (arr stack, FlareSolverr and similar are skipped by default) |
 
 The `data/` volume holds the hub's SSH key, known hosts, machine list, pins, the password hash, sign-in sessions (hashed) and the 24-hour history with the energy counters. Keep it private and back it up.
+
+## Alerts (ntfy)
+
+1. In the ntfy app, subscribe to a topic with a name nobody will guess. On the public ntfy.sh, **anyone who knows the topic name can read it**, so treat it like a password.
+2. Set `GPUWATCH_NTFY_URL=https://ntfy.sh/<that topic>` (or the address of your own ntfy server) and recreate the container.
+3. Open **Manage machines** and press **Send a test**.
+
+| Alert | When | All-clear |
+|---|---|---|
+| Offline | no data for 2 minutes | back for 30 seconds |
+| Almost out of memory | memory pressure `critical` for 10 seconds | `normal` for a minute |
+| Short of memory | memory pressure `warning` for 2 minutes | `normal` for a minute |
+| GPU too hot | 85°C or more for a minute | 80°C or less for a minute |
+
+Messages contain the machine's name and the reading, nothing else. gpuwatch can't report its own failure: let something on another machine (Uptime Kuma, for example) watch `http://<host>:9180/healthz`.
 
 ## Home Assistant (MQTT)
 

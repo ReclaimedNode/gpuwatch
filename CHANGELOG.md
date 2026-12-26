@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.5.0
+
+### Added
+- **Alerts on your phone through [ntfy](https://ntfy.sh)**, sent by the hub itself, without a broker or Home Assistant. Set `GPUWATCH_NTFY_URL` to a topic (`https://ntfy.sh/your-topic` or your own server) and gpuwatch tells you when a machine has been offline for 2 minutes, when one runs short of memory, and when a GPU stays at 85°C or more for a minute, with a second message when it is over. Problems that start together arrive as one message, and what can't be sent is kept and tried again. **Manage machines** shows whether it works and has a **Send a test** button.
+
 ## 2.4.0
 
 ### Added
