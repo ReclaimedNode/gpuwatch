@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.1
+
+### Fixed
+- **A locked machine looked out of date when it was not.** Its card said `Collector: installed on this machine (v2.6.0)` next to a hub on 2.7.0, although that collector is the current one. The card now says "up to date", and names a version only when the collector really is older than the hub's. A dashboard left open across a hub update also kept the old page, which marked every locked machine for an update; an open dashboard now reloads itself once when the hub's version changes.
+
+### Security
+- The four findings of the first code scan, none of them a hole: the MQTT TLS connection now states TLS 1.2 as its minimum instead of relying on Python's default; the notice about an unreadable `GPUWATCH_TRUSTED_PROXY` entry and the one about a short passphrase no longer look like they print a secret (they never did); and the dashboard's script hash is computed without a regular expression over HTML.
+
 ## 2.7.0
 
 ### Added
