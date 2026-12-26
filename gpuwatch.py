@@ -52,7 +52,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -99,11 +99,15 @@ def parse_size(s):
 #   --api-key X, --hf-token=X, OPENAI_API_KEY=X, AWS_SECRET_ACCESS_KEY=X, Authorization: Bearer X
 # Names that merely contain such a word (--max-tokens, --api-key-file, --tokenizer) are left alone.
 _SECRET_WORDS = (r"api[-_]?key|apikey|access[-_]?token|auth[-_]?token|token|secret(?:[-_](?:access[-_])?key)?|"
-                 r"password|passwd|pwd|bearer|credentials?|private[-_]?key")
+                 r"password|passwd|pwd|passphrase|bearer|credentials?|private[-_]?key")
 _SECRET_RE = re.compile(
     r"(?i)((?:--?)?\b[\w.-]*?(?:" + _SECRET_WORDS + r")(?:\s*[=:]\s*|\s+))(\"[^\"]*\"|'[^']*'|\S+)")
 _ENV_KEY_RE = re.compile(r"(\b[A-Z][A-Z0-9_]*_KEY=)(\"[^\"]*\"|'[^']*'|\S+)")      # STRIPE_KEY=..., SIGNING_KEY=...
 _URL_CRED_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@")
+# an Authorization header of any scheme (Basic carries the password itself), and curl-style -u user:password
+_AUTH_HDR_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|negotiate)\s+)?)\S+")
+_USER_PASS_RE = re.compile(r"((?:^|\s)(?:-u|--user)(?:\s+|=)[^\s:]+:)\S+")
+_PASS_FLAG_RE = re.compile(r"((?:^|\s)--?[\w-]*pass(?:\s+|=)|\bsshpass\s+-p\s*)(\"[^\"]*\"|'[^']*'|\S+)")     # --pass X, sshpass -p X
 
 
 def redact(cmd):
@@ -112,6 +116,9 @@ def redact(cmd):
         return cmd
     cmd = _SECRET_RE.sub(lambda m: m.group(1) + "***", str(cmd))
     cmd = _ENV_KEY_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _AUTH_HDR_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _USER_PASS_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _PASS_FLAG_RE.sub(lambda m: m.group(1) + "***", cmd)
     return _URL_CRED_RE.sub(lambda m: m.group(1) + "***@", cmd)
 
 
@@ -125,7 +132,9 @@ def fnum(v):
 def write_private(path, obj, indent=None):
     """Write JSON readable only by this user, replacing the old file in one step."""
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)          # also when a leftover .tmp with wider permissions was reused
     with os.fdopen(fd, "w") as f:
         json.dump(obj, f, indent=indent)
     os.replace(tmp, path)
@@ -941,7 +950,17 @@ CHECK_SECONDS = 30      # TCP liveness check of services already found
 RETRY_SECONDS = (30, 60, 120, 240, 480, 960)   # a new port that isn't a known service yet: a big model can take a while to load
 REFRESH_SECONDS = 300   # re-read a known service's version / model list (one request to an endpoint it has)
 DROP_AFTER = 3          # failed checks before a service is dropped until the next full scan
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A request goes to the address it was made for and nowhere else: following a redirect would send
+    a pinned service's API key, or the ntfy token, to whatever host the answer names."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 KIND_LABEL = {"vllm": "vLLM", "mlxserve": "mlx-serve", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
               "invokeai": "InvokeAI", "comfyui": "ComfyUI", "plex": "Plex", "jellyfin": "Jellyfin", "frigate": "Frigate",
               "custom": "service"}
@@ -1897,6 +1916,7 @@ class Remote:
             script = self.hub.script.replace('PINS_JSON = "[]"', "PINS_JSON = %r" % json.dumps(self.hub.pins.get(self.target, [])), 1)
             cmd = ["ssh", "-F", "/dev/null", "-T", "-i", self.hub.key, "-p", port,
                    "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
+                   "-o", "PreferredAuthentications=publickey", "-o", "UpdateHostKeys=no",
                    "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + self.hub.known_hosts,
                    "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
                    "-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "Tunnel=no",
@@ -1906,7 +1926,7 @@ class Remote:
             errlines = deque(maxlen=6)
             got = False
             try:
-                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.hub.child_env,
                                      stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
                 self.proc = p
 
@@ -1959,11 +1979,14 @@ class Hub:
         os.makedirs(sshdir, mode=0o700, exist_ok=True)
         self.ssh_user = args.ssh_user or os.environ.get("GPUWATCH_SSH_USER") or "root"
         self.remote_args = os.environ.get("GPUWATCH_REMOTE_ARGS", "")
+        # ssh and ssh-keygen are started without the hub's settings: the login password, API token, MQTT
+        # password and ntfy token are in GPUWATCH_* variables and are none of their business
+        self.child_env = {k: v for k, v in os.environ.items() if not k.startswith("GPUWATCH_")}
         self.key = os.path.join(sshdir, "id_ed25519")
         self.known_hosts = os.path.join(sshdir, "known_hosts")
         if not os.path.exists(self.key):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "gpuwatch-hub", "-f", self.key],
-                           check=True)
+                           check=True, env=self.child_env)
         with open(self.key + ".pub") as f:
             self.pubkey = f.read().strip()
         with open(os.path.abspath(__file__)) as f:
@@ -2081,7 +2104,7 @@ class Hub:
         except ValueError:
             return False
         name = host if port == "22" else "[%s]:%s" % (host, port)
-        subprocess.run(["ssh-keygen", "-q", "-R", name, "-f", self.known_hosts],
+        subprocess.run(["ssh-keygen", "-q", "-R", name, "-f", self.known_hosts], env=self.child_env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         try:
             os.remove(self.known_hosts + ".old")
@@ -2333,13 +2356,6 @@ class Mqtt:
 
 # ----------------------------------------------------------------------------- alerts (ntfy)
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """The ntfy token only ever goes to the server that was configured."""
-
-    def redirect_request(self, *a, **kw):
-        return None
-
-
 class Alerts:
     """Sends a push notification through ntfy when a machine needs attention, and another when it is over.
 
@@ -2502,6 +2518,34 @@ class Alerts:
 # ----------------------------------------------------------------------------- authentication
 
 PBKDF2_ITERS = 600000       # OWASP guidance for PBKDF2-HMAC-SHA256
+EXAMPLE_PASSWORDS = ("choose-a-long-passphrase",)       # what .env.example ships with: public, so never a password
+SHORT_PASSWORD = 12
+
+
+class Throttle:
+    """A token bucket per key: `burst` tries at once, then one more every `every` seconds."""
+
+    def __init__(self, burst, every, keep=2048):
+        self.burst, self.every, self.keep = float(burst), float(every), keep
+        self.lock = threading.Lock()
+        self.buckets = {}       # key -> (tokens left, time of that count)
+
+    def take(self, key, now=None):
+        """0 if this try is allowed (and counted), else the seconds until the next one is."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            if key not in self.buckets and len(self.buckets) >= self.keep:
+                # forget clients whose bucket has filled up again; if all are still being held back, so is a new one
+                self.buckets = {k: (n, t) for k, (n, t) in self.buckets.items() if n + (now - t) / self.every < self.burst}
+                if len(self.buckets) >= self.keep:
+                    return int(math.ceil(self.every))
+            tokens, t = self.buckets.get(key, (self.burst, now))
+            tokens = min(self.burst, tokens + max(0.0, now - t) / self.every)
+            if tokens < 1:
+                self.buckets[key] = (tokens, now)
+                return int(math.ceil((1 - tokens) * self.every))
+            self.buckets[key] = (tokens - 1, now)
+            return 0
 
 
 class Auth:
@@ -2512,8 +2556,11 @@ class Auth:
         self.path = os.path.join(data_dir, "auth.json")
         self.sessions_path = os.path.join(data_dir, "sessions.json")
         self.lock = threading.Lock()
-        self.fail_lock = threading.Lock()
-        self.fails = 0
+        # Sign-in tries are counted before the password is looked at, and refused at once when there are too
+        # many: per client (5, then one every 3 s) and for everyone together (10, then one a second). Guessing
+        # stays impractical, and a flood of tries can neither pile up waiting threads nor keep the CPU hashing.
+        self.per_client, self.everyone = Throttle(5, 3.0), Throttle(10, 1.0)
+        self.hashing = threading.BoundedSemaphore(2)
         cfg = {}
         try:
             with open(self.path) as f:
@@ -2530,6 +2577,16 @@ class Auth:
         except Exception:
             pass
         env_pw = os.environ.get("GPUWATCH_PASSWORD", "")
+        if env_pw in EXAMPLE_PASSWORDS:
+            sys.stderr.write("gpuwatch: GPUWATCH_PASSWORD is still the example from .env.example, which anyone can "
+                             "look up. It is ignored: choose your own passphrase.\n")
+            if cfg.get("pw") and self._verify(env_pw, cfg["pw"]):
+                cfg.pop("pw")                          # an earlier start accepted it: replaced by a generated one below
+                self.sessions = {}
+            env_pw = ""
+        elif env_pw and len(env_pw) < SHORT_PASSWORD:
+            sys.stderr.write("gpuwatch: GPUWATCH_PASSWORD has fewer than %d characters. A longer passphrase is "
+                             "much harder to guess.\n" % SHORT_PASSWORD)
         if env_pw:
             if not (cfg.get("pw") and self._verify(env_pw, cfg["pw"])):
                 if cfg.get("pw"):
@@ -2592,14 +2649,17 @@ class Auth:
         except Exception:
             return False
 
+    def throttled(self, client):
+        """0 if this client may try a password now, else the seconds to wait. Every call that returns 0 counts as a try."""
+        return self.per_client.take(str(client)) or self.everyone.take("")
+
     def login(self, pw):
-        ok = bool(pw) and len(pw) <= 256 and self._verify(pw, self.pw)
-        if not ok:
-            with self.fail_lock:          # serialised slow-down: online guessing is impractical
-                self.fails += 1
-                time.sleep(1.0 if self.fails < 20 else 5.0)
+        if not pw or len(pw) > 256:
             return None
-        self.fails = 0
+        with self.hashing:                # at most two password hashes at a time
+            ok = self._verify(pw, self.pw)
+        if not ok:
+            return None
         tok = secrets.token_urlsafe(32)
         with self.lock:
             if self._iters(self.pw) < PBKDF2_ITERS:       # hash made by an older version: upgrade it now
@@ -2642,6 +2702,10 @@ color:#000;border:0;border-radius:4px;cursor:pointer}.e{color:#ff5f56;margin-top
 <body><form method="post" action="/login"><h1>gpuwatch</h1>
 <input type="password" name="password" placeholder="password" autofocus autocomplete="current-password">
 <button type="submit">Sign in</button>{{ERR}}</form></body></html>"""
+
+
+def login_page(err=""):
+    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").encode()
 
 
 # ----------------------------------------------------------------------------- Prometheus / Homepage
@@ -2809,7 +2873,10 @@ def summary_all(snaps):
 
 class Handler(BaseHTTPRequestHandler):
     hub = None
-    server_version = "gpuwatch/" + VERSION
+    server_version = "gpuwatch"     # no version numbers (ours or Python's) for someone who has not signed in
+
+    def version_string(self):
+        return self.server_version
     timeout = 20            # seconds a client may take to send its request: a slow one can't hold a thread
 
     def log_message(self, *a):
@@ -2878,9 +2945,15 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
         return urllib.parse.urlsplit(origin).netloc == host
 
+    def _length(self, limit):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        return min(max(n, 0), limit)
+
     def _json_body(self, limit=65536):
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(min(max(n, 0), limit)) or b"{}")
+        body = json.loads(self.rfile.read(self._length(limit)) or b"{}")
         if not isinstance(body, dict):
             raise ValueError("expected a JSON object")
         return body
@@ -2895,8 +2968,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
         if path == "/login":
-            err = '<div class="e">Wrong password</div>' if "e=1" in self.path else ""
-            self._send(200, LOGIN_PAGE.replace("{{ERR}}", err).encode(), "text/html; charset=utf-8")
+            self._send(200, login_page("Wrong password" if "e=1" in self.path else ""), "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
         if path == "/metrics" or path.startswith("/api/summary"):
@@ -2941,10 +3013,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         a = self.hub
         if path == "/login":
-            n = min(max(int(self.headers.get("Content-Length") or 0), 0), 4096)
-            form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+            form = urllib.parse.parse_qs(self.rfile.read(self._length(4096)).decode("utf-8", "replace"))
             if not self._same_origin():
                 self._send(403, {"error": "bad origin"})
+                return
+            wait = a.auth.throttled(self.client_address[0])
+            if wait:
+                self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait),
+                           "text/html; charset=utf-8", {"Retry-After": str(wait)})
                 return
             tok = a.auth.login((form.get("password") or [""])[0])
             if not tok:
@@ -2994,9 +3070,51 @@ class Handler(BaseHTTPRequestHandler):
                 old = {x["url"]: x.get("key", "") for x in a.pins.get(norm_target(str(t)), [])}
                 for x in lst if isinstance(lst, list) else []:
                     if isinstance(x, dict) and not x.get("key"):
-                        x["key"] = old.get(x.get("url"), "")
+                        x["key"] = old.get(str(x.get("url", "")), "")
         a.save_hosts(hosts, pins)
         self._send(200, a.config())
+
+
+class Server(ThreadingHTTPServer):
+    """The web server, with a ceiling on the requests it works on at once (in all, and per client address).
+    One more than that is closed straight away instead of getting a thread, so a client that opens connections
+    and leaves them hanging can't use up the container's process limit, which the SSH sessions need too."""
+    daemon_threads = True
+    MAX, MAX_PER_CLIENT = 128, 48
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._busy, self._busy_total, self._busy_lock = {}, 0, threading.Lock()
+
+    def _done(self, ip):
+        with self._busy_lock:
+            self._busy_total -= 1
+            if self._busy.get(ip, 0) <= 1:
+                self._busy.pop(ip, None)
+            else:
+                self._busy[ip] -= 1
+
+    def process_request(self, request, client_address):
+        ip = client_address[0]
+        with self._busy_lock:
+            full = self._busy_total >= self.MAX or self._busy.get(ip, 0) >= self.MAX_PER_CLIENT
+            if not full:
+                self._busy_total += 1
+                self._busy[ip] = self._busy.get(ip, 0) + 1
+        if full:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._done(ip)                 # no thread was started for it
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._done(client_address[0])
 
 
 def stream(args):
@@ -3053,9 +3171,9 @@ def main():
         ap.error("run with --hub (the web server). The unauthenticated agent mode of 1.x was removed in 2.0; "
                  "machines are collected over SSH instead, see the README.")
 
+    os.umask(0o077)             # whatever the hub or ssh writes (known_hosts, state files) is for this user only
     hub = Handler.hub = Hub(args)
-    srv = ThreadingHTTPServer((args.bind, args.port), Handler)
-    srv.daemon_threads = True
+    srv = Server((args.bind, args.port), Handler)
     print("gpuwatch %s (hub) on http://%s:%d" % (VERSION, args.bind, args.port), flush=True)
 
     def stop(*_):

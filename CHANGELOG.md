@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.5.1
+
+A security review of the hub and the collector. Nothing in it needs a change to your setup.
+
+### Security
+- **A flood of wrong passwords could take the dashboard down.** Every failed sign-in kept a thread waiting its turn for a delay, with no limit on how many: 150 wrong passwords sent at once left 150 threads waiting for minutes, enough to hit the container's process limit, which the SSH sessions to the machines share. Sign-in tries are now counted before the password is looked at and refused straight away (HTTP 429) once there are too many: 5 per client address and then one every 3 seconds, 10 for everyone together and then one a second. No more than two password hashes are computed at a time.
+- **The web server works on at most 128 requests at once, 48 per client address.** A connection over the limit is closed instead of getting a thread, so connections left hanging can't use up the process limit either.
+- **The collector no longer follows redirects.** A service on a machine could answer a probe with a redirect to another host, and the collector would fetch that address and send a pinned service's API key along with it.
+- **The example passphrase from `.env.example` is refused.** It is public. With it in `GPUWATCH_PASSWORD` the hub now ignores it, says so in the log and generates a passphrase as if none was set. A passphrase under 12 characters gets a warning in the log.
+- **ssh and ssh-keygen start without the hub's settings.** They used to inherit the login password, API token, MQTT password and ntfy token in their environment.
+- More command-line secrets are hidden on the machine: `Authorization: Basic …` (and any other scheme), `-u user:password`, `--pass`, `--passphrase` and `sshpass -p`.
+- The `Server` header no longer gives the gpuwatch and Python versions to someone who has not signed in.
+- Files the hub writes are created for its own user only (`umask 077`, which now covers `known_hosts` too), and the container's start-up no longer follows a symbolic link in `/data` when it hands the folder to `nobody`.
+- ssh is told to use the key only (`PreferredAuthentications=publickey`) and not to take extra host keys from a server (`UpdateHostKeys=no`).
+- The build pins every GitHub Action to a commit instead of a tag, stops leaving the checkout token in the working copy, and fails on known high-severity vulnerabilities in the image, not only critical ones.
+
+### Changed
+- [SECURITY.md](SECURITY.md) now says plainly what the hub's SSH key is worth: whoever has it can run their own code on every authorized machine as the account it is authorized for. The forced command limits where and how, not what. Use a dedicated account without sudo.
+
 ## 2.5.0
 
 ### Added
