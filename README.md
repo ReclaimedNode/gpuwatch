@@ -24,6 +24,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 ## Features
 
 - **Detail windows:** ⧉ opens a machine in a floating window that you can move, resize and stack. It shows per-GPU tiles with utilization rings and VRAM/power bars, headline tok/s with a sparkline, and a serving panel (prefill/decode tok/s, TTFT p50/p95, running/waiting, KV cache %), plus graphs and processes. Esc closes the top one.
+- **Table view for many machines:** one row per machine (GPUs reporting, load, memory, hottest card, fans, power, and what needs attention), sortable, with a "problems only" filter. It is the default above 20 machines; a row opens the machine's detail window. See [Large fleets](#large-fleets).
 - **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature (one reading per GPU), a CPU usage bar with RAM and CPU temperature, and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, the CPU with a bar per core, graphs and a process table.
 - **CPU:** model and core count, total and per-core usage, clock, package temperature and load average, with its own graph (15 minutes sample by sample, 1 to 24 hours from the hub's history). Nothing extra to install or allow: Linux reads `/proc` and `/sys` as the normal SSH user; macOS shows usage, P/E cores and load (clock and temperature there would need root, so they are left out). CPU power is not measured.
 - **Memory pressure and swap:** a chip on the card warns when a machine runs short of memory, before the system starts stopping programs. macOS reports the level itself, Linux the share of time spent waiting for memory. No root needed.
@@ -118,6 +119,8 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_API_TOKEN` | generated | read-only token for `/metrics` and `/api/summary` |
 | `GPUWATCH_TRUSTED_PROXY` | none | your reverse proxy's address or network as the hub sees it (comma-separated for several). Sign-in tries are then counted per visitor instead of all against the proxy. The log names the address at the first sign-in through a proxy |
 | `GPUWATCH_DEMO_FLEET` | off | `1` = simulated machines |
+| `GPUWATCH_DEMO_RIGS` | `0` | with the demo fleet: this many simulated 8-GPU rigs on top (up to 1000), to see the table view |
+| `GPUWATCH_MAX_MACHINES` | `64` | how many machines the hub accepts (up to 1024). Raise the container's limits with it: [Large fleets](#large-fleets) |
 | `GPUWATCH_PORT` | `9180` | listen port inside the container |
 | `GPUWATCH_MQTT_HOST` | off | MQTT broker to publish to (see [Home Assistant](#home-assistant-mqtt)) |
 | `GPUWATCH_MQTT_PORT` | `1883` (`8883` with TLS) | broker port |
@@ -131,6 +134,8 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_NTFY_CLICK` | none | page to open when an alert is tapped, e.g. this dashboard's address |
 | `GPUWATCH_ALERT_OFFLINE_SECONDS` | `120` | how long a machine must be silent before it counts as offline (at least 30) |
 | `GPUWATCH_ALERT_GPU_TEMP` | `85` | GPU temperature in °C that triggers an alert after a minute; `0` = off |
+| `GPUWATCH_ALERT_GPU_LOST` | on | alert when a machine reports fewer GPUs than it has before, for a minute; `0` = off |
+| `GPUWATCH_ALERT_FAN` | on | alert when a GPU at 70°C or more has its fan at 0% for a minute; `0` = off |
 
 Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in its environment; not the hub container):
 
@@ -167,6 +172,27 @@ Sign-in tries are limited (5 per address, then one every 3 seconds), see [SECURI
 | GPU too hot | 85°C or more for a minute | 80°C or less for a minute |
 
 Messages contain the machine's name and the reading, nothing else. gpuwatch can't report its own failure: let something on another machine (Uptime Kuma, for example) watch `http://<host>:9180/healthz`.
+
+## Large fleets
+
+gpuwatch was built for a handful of machines, and it also copes with a room full of rigs:
+
+- **Table view** (the `table` box in the top bar, on by default above 20 machines): one row per machine, click a column to sort, tick `problems only` to see just the machines that need a look.
+- **Adding many machines at once:** in **Manage machines**, type a range such as `192.168.1.10-40` or `miner@192.168.1.10-40:22`. Several ranges and addresses can go in one line, separated by spaces.
+- **A missing GPU:** the hub remembers the most GPUs each machine has reported. When fewer report, the card and the table say `7 of 8`, and an alert goes out after a minute. If it stays that way for a day, the lower number becomes the machine's normal.
+- **A stopped fan:** a card at 70°C or more with its fan at 0% is marked, and alerted on after a minute. Cards whose fans rest while cool are left alone.
+- The page asks the hub for the whole fleet in one compressed request a second, however many machines there are, and fetches a machine's history only when you open it.
+
+Above the default 64 machines, set `GPUWATCH_MAX_MACHINES` and raise the two limits in `compose.yaml` to match. Per machine the hub keeps one SSH connection open, so allow roughly:
+
+| | |
+|---|---|
+| `pids_limit` | 150 + 4 for each machine |
+| `mem_limit` | 150 MB + 0.5 MB for each GPU |
+
+For 200 rigs of 8 cards that is `pids_limit: 950` and `mem_limit: 1g`. Each machine still needs the hub's key, as in [Adding machines](#adding-machines); the dashboard's setup command is the same for all of them, so it suits a loop or your usual provisioning tool.
+
+What it does not do: hashrate, shares, pool status or anything else from the mining program, and fan or clock control. It shows what `nvidia-smi` reports.
 
 ## Home Assistant (MQTT)
 

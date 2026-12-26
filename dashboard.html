@@ -121,6 +121,19 @@
   .procs tr:nth-child(2) td{background:#108a9c;color:#fff}
   .procs td.t{color:var(--mag)}
   .empty{padding:40px 14px;color:var(--dim);white-space:pre-wrap}
+  body.tablemode #hosts, body.tablemode #expAll, body.tablemode #colAll{display:none}
+  #fleet{padding:8px 14px 24px;overflow-x:auto}
+  #fleet table{border-collapse:collapse;width:100%;font-size:12px}
+  #fleet th{text-align:right;color:var(--dim);font-weight:normal;font-size:11px;letter-spacing:.04em;padding:4px 10px;cursor:pointer;white-space:nowrap;border-bottom:1px solid #2a3139;user-select:none}
+  #fleet th:nth-child(-n+2), #fleet td:nth-child(-n+2), #fleet th:last-child, #fleet td:last-child{text-align:left}
+  #fleet th.on{color:#fff}
+  #fleet td{padding:5px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid #1a2028}
+  #fleet td:last-child{white-space:normal}
+  #fleet tr[data-h]{cursor:pointer} #fleet tr[data-h]:hover td{background:#141a21}
+  #fleet tr.off td{color:var(--dim)}
+  #fleet .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green)}
+  #fleet .dot.r{background:var(--red)} #fleet .dot.y{background:var(--yellow)}
+  #fleet .more{color:var(--dim);padding:8px 10px}
 
   /* ---------- floating detail windows ---------- */
   #wins{position:fixed;inset:0;pointer-events:none;z-index:50}
@@ -232,6 +245,8 @@
       <option value="3600">1 hour</option><option value="21600">6 hours</option><option value="86400">24 hours</option></select>
   </label>
   <label><input type="checkbox" id="compact"> compact</label>
+  <label title="one row per machine: for many machines"><input type="checkbox" id="tableMode"> table</label>
+  <label id="probLabel" hidden title="only machines that have something wrong"><input type="checkbox" id="onlyProblems"> problems only</label>
   <button id="expAll">Expand all</button><button id="colAll">Collapse all</button>
   <button id="manageBtn">Manage machines</button>
   <button id="logoutBtn" hidden>Sign out</button>
@@ -241,7 +256,7 @@
 <div id="keyPanel" class="keyp" hidden>
   <div class="row addrow"><span class="c">Add machine</span>
     <input id="addHost" type="text" placeholder="add machine  e.g. 192.168.1.50 or user@192.168.1.51" autocomplete="off">
-    <button id="addBtn">Add</button><span class="d">· remove a machine with its ✕ while this panel is open</span></div>
+    <button id="addBtn">Add</button><span class="d">· a range works too: 192.168.1.10-40 · remove a machine with its ✕ while this panel is open</span> <span id="addNote" class="y"></span></div>
   <div class="hubkey">
   <div><span class="c">Hub public key</span> <span class="d">— authorize it on each machine for the SSH user the hub logs in as</span></div>
   <pre id="pubkey"></pre>
@@ -273,6 +288,7 @@
   </div>
 </div>
 <div id="totals" class="totals"></div>
+<div id="fleet" hidden></div>
 <div id="hosts"></div>
 <div id="wins"></div>
 
@@ -284,7 +300,7 @@
   const GiB = 1073741824, MiB = 1048576;
   const S = {
     hosts: [], pubkey: '', sshUser: '', interval: 1000,
-    data: {}, hist: {}, long: {}, inflight: {}, expanded: {}, el: {}, timer: null
+    data: {}, hist: {}, long: {}, seeded: {}, expanded: {}, el: {}, timer: null, tableMode: false, onlyProblems: false, sort: null
   };
 
   // ---------- storage (best effort) ----------
@@ -346,7 +362,8 @@
       util: numOr(c.util) == null ? numOr(h.cpu) : numOr(c.util), clock: numOr(c.clock), clock_max: numOr(c.clock_max),
       temp: numOr(c.temp), per_core: (Array.isArray(c.per_core) ? c.per_core : []).slice(0, 1024).map(numOr),
       load: (Array.isArray(c.load) ? c.load : []).slice(0, 3).map(numOr)};
-    o.gpus = (Array.isArray(j.gpus) ? j.gpus : []).slice(0, 16).map((g, i) => {
+    o.gpus_expected = Number.isInteger(j.gpus_expected) && j.gpus_expected > 0 && j.gpus_expected <= 64 ? j.gpus_expected : null;
+    o.gpus = (Array.isArray(j.gpus) ? j.gpus : []).slice(0, 32).map((g, i) => {
       g = g || {};
       const r = {index: intOr(g.index, i), name: strOr(g.name, 80), bus: g.bus == null ? null : strOr(g.bus, 40),
         util: numOr(g.util), mem_used: numOr(g.mem_used), mem_total: numOr(g.mem_total), mem_in_use: numOr(g.mem_in_use),
@@ -488,15 +505,28 @@
       if (r.ok) { const j = await r.json(); S.hosts = j.hosts; if (j.pins) S.pins = j.pins; }
     } catch(e) {}
   }
+  // "192.168.1.10-40" or "user@192.168.1.10-192.168.1.40:22" -> every address in between (the last number only)
+  function expandRange(t){
+    const m = /^((?:[^@\s]+@)?)(\d+\.\d+\.\d+\.)(\d+)-(\d+\.\d+\.\d+\.)?(\d+)((?::\d+)?)$/.exec(t);
+    if (!m || (m[4] && m[4] !== m[2])) return [t];
+    const a = +m[3], b = +m[5];
+    if (a > b || b > 255) return [t];
+    return Array.from({length: b - a + 1}, (_, i) => m[1] + m[2] + (a + i) + m[6]);
+  }
   async function addHost(raw){
-    const list = raw.split(/[\s,]+/).map(normHost).filter(Boolean);
-    let added = false;
-    for (const h of list) if (!S.hosts.includes(h)) { S.hosts.push(h); added = true; }
-    if (added) { await saveHosts(); build(); pollAll(); }
+    const list = raw.split(/[\s,]+/).flatMap(expandRange).map(normHost).filter(Boolean);
+    let added = 0;
+    for (const h of list) if (!S.hosts.includes(h)) { S.hosts.push(h); added++; }
+    if (!added) return;
+    const asked = S.hosts.length;
+    await saveHosts();
+    document.getElementById('addNote').textContent = S.hosts.length < asked
+      ? `only ${S.hosts.length} machines fit: raise GPUWATCH_MAX_MACHINES for more (see the README)` : '';
+    build(); pollAll();
   }
   async function removeHost(h){
     S.hosts = S.hosts.filter(x => x !== h);
-    delete S.data[h]; delete S.hist[h]; delete S.long[h];
+    delete S.data[h]; delete S.hist[h]; delete S.long[h]; delete S.seeded[h];
     closeWin(h);
     await saveHosts(); build();
   }
@@ -560,7 +590,7 @@
     const e = S.el[h]; if (!e) return;
     e.sec.classList.toggle('collapsed', !on);
     e.sec.querySelector('.tg').textContent = on ? '▼' : '▶';
-    if (on) render(h);
+    if (on) { seed(h); render(h); }
   }
   // removal asks via a second click within 3 s instead of a blocking dialog
   const pendingRemove = {};
@@ -799,9 +829,88 @@
       const sz = p ? (p.gpu_mem != null ? p.gpu_mem : p.host_mem) : 0;
       if (p && sz > 1073741824) out.push(`<span class="chip proc" title="${esc(p.command)}"><b>process</b>${esc(shortCmd(p.command))} <i>· ${gi1(sz)}</i></span>`);
     }
+    const lost = j.gpus_expected ? j.gpus_expected - (j.gpus || []).length : 0;
+    const still = (j.gpus || []).filter(g => g.fan === 0 && (g.temp || 0) >= 70);
+    if (still.length) out.unshift(`<span class="chip crit" title="A hot card with its fan at 0%: the fan has probably failed or is blocked."><span class="dot"></span><b>fan stopped</b>GPU ${still.map(g => g.index).join(', ')}</span>`);
+    if (lost > 0) out.unshift(`<span class="chip crit" title="This machine has shown ${j.gpus_expected} GPUs before. A card that drops out has usually crashed or lost its riser or power. After a day with fewer, that is taken as the machine's normal."><span class="dot"></span><b>${lost} GPU${lost > 1 ? 's' : ''} missing</b>${(j.gpus || []).length} of ${j.gpus_expected} reporting</span>`);
     if (ho.pressure === 'warning' || ho.pressure === 'critical')
       out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
+  }
+
+  // what is wrong with a machine right now: [[colour class, text]], the most serious first
+  function problems(h){
+    const d = S.data[h];
+    if (!d) return [];
+    if (!d.ok) return d.err === 'connecting' ? [] : [['r', d.err || 'offline']];
+    const j = d.j, out = [];
+    if (!j) return out;
+    const n = j.gpus.length, miss = j.gpus_expected ? j.gpus_expected - n : 0;
+    if (miss > 0) out.push(['r', `${miss} GPU${miss > 1 ? 's' : ''} missing (${n} of ${j.gpus_expected})`]);
+    const still = j.gpus.filter(g => g.fan === 0 && (g.temp || 0) >= 70);
+    if (still.length) out.push(['r', `fan stopped on GPU ${still.map(g => g.index).join(', ')}`]);
+    const hot = j.gpus.filter(g => g.temp != null && g.temp >= 85).length;
+    if (hot) out.push(['y', `${hot} GPU${hot > 1 ? 's' : ''} at 85°C or more`]);
+    if (j.host.pressure === 'critical') out.push(['r', 'almost out of memory']);
+    else if (j.host.pressure === 'warning') out.push(['y', 'short of memory']);
+    if (j.installed && j.rev !== S.collectorRev) out.push(['y', 'collector needs updating']);
+    return out;
+  }
+
+  // ---------- table view: one row per machine ----------
+  const COLS = [['st', ''], ['name', 'MACHINE'], ['gpus', 'GPUS'], ['util', 'GPU %'], ['mem', 'MEM %'], ['temp', 'HOTTEST'],
+                ['fan', 'FAN %'], ['power', 'POWER'], ['notes', 'NEEDS ATTENTION']];
+  function rowOf(h){
+    const d = S.data[h] || {}, j = d.ok ? d.j : null, probs = problems(h);
+    const r = {h, name: (d.j && d.j.hostname) || h, probs, waiting: !d.ok && (!d.err || d.err === 'connecting'), on: !!j,
+               st: !j ? (d.err && d.err !== 'connecting' ? 2 : 1) : probs.some(p => p[0] === 'r') ? 2 : probs.length ? 1 : 0,
+               notes: probs.length, gpus: null, util: null, mem: null, temp: null, fan: null, power: null};
+    if (!j) return r;
+    const g = j.gpus, nums = k => g.map(x => x[k]).filter(v => v != null);
+    const u = nums('util'), t = nums('temp'), f = nums('fan'), p = nums('power');
+    const used = g.reduce((a, x) => a + (x.mem_used || 0), 0), tot = g.reduce((a, x) => a + (x.mem_total || 0), 0);
+    r.gpus = g.length; r.expected = j.gpus_expected;
+    r.util = u.length ? u.reduce((a, b) => a + b, 0) / u.length : null;
+    r.mem = tot ? 100 * used / tot : null;
+    r.temp = t.length ? Math.max(...t) : null;
+    r.fan = f.length ? Math.min(...f) : null; r.fanHi = f.length ? Math.max(...f) : null;
+    r.power = p.length ? p.reduce((a, b) => a + b, 0) : null;
+    return r;
+  }
+  function renderTable(){
+    const box = document.getElementById('fleet');
+    box.hidden = !S.tableMode || !S.hosts.length;
+    if (box.hidden) return;
+    let rows = S.hosts.map(rowOf);
+    const all = rows.length, bad = rows.filter(r => r.st > 0 && !r.waiting).length;
+    if (S.onlyProblems) rows = rows.filter(r => r.probs.length);
+    if (S.sort) {
+      const [k, dir] = S.sort;
+      rows.sort((a, b) => {
+        const x = a[k], y = b[k];
+        if (x == null || y == null) return (x == null) - (y == null);          // machines without a reading go last
+        return dir * (typeof x === 'string' ? x.localeCompare(y, undefined, {numeric: true}) : x - y);
+      });
+    }
+    const num = (v, unit) => v == null ? '<span class="d">–</span>' : Math.round(v) + (unit || '');
+    const head = COLS.map(([k, label]) => `<th data-k="${k}"${S.sort && S.sort[0] === k ? ' class="on"' : ''}>${label}${S.sort && S.sort[0] === k ? (S.sort[1] > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
+    const body = rows.slice(0, 1024).map(r => {
+      const temp = r.temp == null ? num(null) : `<span class="${r.temp >= 85 ? 'r' : r.temp >= 75 ? 'y' : 'g'}">${Math.round(r.temp)}°C</span>`;
+      const gp = r.gpus == null ? num(null) : (r.expected && r.gpus < r.expected ? `<span class="r">${r.gpus} of ${r.expected}</span>` : String(r.gpus));
+      const fan = r.fan == null ? num(null) : (r.fan === r.fanHi ? num(r.fan) : `${Math.round(r.fan)}–${Math.round(r.fanHi)}`);
+      const notes = r.waiting ? '<span class="d">connecting…</span>' : r.probs.map(([c, t]) => `<span class="${c}">${esc(t)}</span>`).join('<span class="d"> · </span>');
+      return `<tr data-h="${esc(r.h)}"${r.on ? '' : ' class="off"'}><td><span class="dot${r.st === 2 ? ' r' : r.st === 1 ? ' y' : ''}"></span></td>` +
+        `<td><b>${esc(r.name)}</b>${r.name !== r.h ? ` <span class="d">${esc(r.h)}</span>` : ''}</td><td>${gp}</td><td>${num(r.util, '%')}</td><td>${num(r.mem, '%')}</td>` +
+        `<td>${temp}</td><td>${fan}</td><td>${num(r.power, ' W')}</td><td>${notes}</td></tr>`;
+    }).join('');
+    setHTML(box, `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>` +
+      `<div class="more">${S.onlyProblems ? `${rows.length} of ${all} machines need attention` : `${all} machines, ${bad} need${bad === 1 ? 's' : ''} attention`} · click a row for its details, a column to sort</div>`);
+  }
+  function setTableMode(on){
+    S.tableMode = on;
+    document.body.classList.toggle('tablemode', on);
+    document.getElementById('probLabel').hidden = !on;
+    if (on) renderTable(); else { document.getElementById('fleet').hidden = true; for (const h of S.hosts) { if (S.expanded[h]) seed(h); render(h); } }
   }
 
   function renderTotals(){
@@ -1074,7 +1183,10 @@
       render(h); drawWin(h);
     } catch(e) {}
   }
-  function refreshLong(){ if (LONG()) for (const h of S.hosts) fetchLong(h); }
+  // graphs are only drawn for an expanded card or an open window, so only those machines' histories are fetched
+  const shown = h => !!(S.expanded[h] && !S.tableMode) || !!W.open[h];
+  function seed(h){ if (S.seeded[h] || !(S.data[h] && S.data[h].ok)) return; S.seeded[h] = true; seedHistory(h); if (LONG()) fetchLong(h); }
+  function refreshLong(){ if (LONG()) for (const h of S.hosts) if (shown(h)) fetchLong(h); }
   // forgetting a pinned host key asks via a second click, like removing a machine
   async function trustHostKey(h, btn){
     if (!btn._armed) {
@@ -1085,36 +1197,46 @@
     btn.disabled = true; btn.textContent = 'reconnecting…';
     try { await api('/hostkey', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({target: h})}); } catch(e) {}
   }
-  async function poll(h){
-    if (S.inflight[h]) return;
-    S.inflight[h] = true;
-    const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), Math.max(3000, S.interval * 2));
-    const t0 = performance.now();
+  // one machine's part of the fleet answer
+  function took(h, m, ms){
     const prev = S.data[h] || {};
-    try {
-      const r = await api(url(h, 'stats'), {signal: ctrl.signal, cache: 'no-store'});
-      if (!r.ok) {
-        let msg = r.status === 403 ? 'not in host list' : r.status === 502 ? 'unreachable' : 'HTTP ' + r.status;
-        try { const b = await r.json(); if (b && b.error) msg = strOr(b.error, 300); } catch(e) {}
-        const er = new Error(msg); er.known = true; throw er;
-      }
-      const j = clean(await r.json());
-      const firstTime = !prev.lastOk;
-      S.data[h] = {ok: true, j, ms: performance.now() - t0, lastOk: Date.now()};
+    if (m && m.snap) {
+      const j = clean(m.snap);
+      S.data[h] = {ok: true, j, ms, lastOk: Date.now()};
       pushHist(h, j);
-      if (firstTime) { seedHistory(h); if (LONG()) fetchLong(h); }
-    } catch(err) {
-      S.data[h] = Object.assign({}, prev, {ok: false, err: err.name === 'AbortError' ? 'timeout' : (err.known ? err.message : 'unreachable')});
-    } finally {
-      clearTimeout(to);
-      S.inflight[h] = false;
-      render(h);
-      renderTotals();
-      renderWin(h);
+      if (shown(h)) seed(h);
+    } else {
+      S.data[h] = Object.assign({}, prev, {ok: false, err: m ? strOr(m.error, 300) || 'no data' : 'not in host list'});
     }
   }
-  function pollAll(){ for (const h of S.hosts) poll(h); }
+  // every machine in one request, however many there are
+  let fleetBusy = false;
+  async function pollAll(){
+    if (!S.hosts.length || fleetBusy) return;
+    fleetBusy = true;
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), Math.max(4000, S.interval * 3));
+    const t0 = performance.now();
+    let by = null, fail = 'unreachable';
+    try {
+      const r = await api('/fleet', {signal: ctrl.signal, cache: 'no-store'});
+      if (r.ok) { by = {}; for (const m of ((await r.json()).machines || [])) if (m && typeof m.target === 'string') by[m.target] = m; }
+      else fail = 'HTTP ' + r.status;
+    } catch(err) {
+      fail = err.name === 'AbortError' ? 'timeout' : (err.known ? err.message : 'unreachable');
+    } finally {
+      clearTimeout(to);
+      fleetBusy = false;
+    }
+    const ms = performance.now() - t0;
+    for (const h of S.hosts) {
+      if (by) took(h, by[h], ms); else S.data[h] = Object.assign({}, S.data[h] || {}, {ok: false, err: fail});
+      if (!S.tableMode) render(h);
+      renderWin(h);
+    }
+    renderTotals();
+    renderTable();
+  }
   function restart(){
     clearInterval(S.timer);
     S.timer = setInterval(pollAll, S.interval);
@@ -1150,6 +1272,7 @@
       ['n', 's', 'e', 'w', 'ne', 'nw', 'sw', 'se'].map(d => `<i class="rz ${d}" data-d="${d}"></i>`).join('');
     document.getElementById('wins').appendChild(el);
     W.open[h] = {el, sig: null, r: null};
+    seed(h);
     el.addEventListener('pointerdown', () => { el.style.zIndex = ++W.z; });
     el.querySelector('.wx').onclick = () => closeWin(h);
     const bar_ = el.querySelector('.wbar');
@@ -1382,12 +1505,26 @@
     document.getElementById('win').onchange = ev => { WINDOW = +ev.target.value; store.set('window', WINDOW); for (const h of S.hosts) { render(h); drawWin(h); } refreshLong(); };
     setInterval(refreshLong, 60000);
     document.body.classList.toggle('compact', compact);
+    document.getElementById('fleet').addEventListener('click', ev => {
+      const th = ev.target.closest('th[data-k]'), tr = ev.target.closest('tr[data-h]');
+      if (th) {                        // first click: highest first (worst first for the status and notes), then reversed, then off
+        const k = th.dataset.k, cur = S.sort && S.sort[0] === k ? S.sort[1] : 0, first = k === 'name' ? 1 : -1;
+        S.sort = cur === 0 ? [k, first] : cur === first ? [k, -first] : null;
+        renderTable();
+      } else if (tr) openWin(tr.dataset.h);
+    });
 
     await loadHosts();
+    // many machines: start in the table (unless this browser was told otherwise)
+    const tm = document.getElementById('tableMode'), op = document.getElementById('onlyProblems'), pref = store.get('table', null);
+    tm.checked = pref == null ? S.hosts.length > 20 : !!pref;
+    tm.onchange = () => { store.set('table', tm.checked); setTableMode(tm.checked); };
+    op.onchange = () => { S.onlyProblems = op.checked; renderTable(); };
+    setTableMode(tm.checked);
     build();
     restart();
     W.layout = store.get('winLayout', {}) || {};
-    for (const h of store.get('winOpen', []) || []) if (S.hosts.includes(h)) openWin(h);
+    for (const h of (store.get('winOpen', []) || []).slice(0, 12)) if (S.hosts.includes(h)) openWin(h);
 
     const inp = document.getElementById('addHost');
     document.getElementById('addBtn').onclick = () => { addHost(inp.value); inp.value = ''; };
