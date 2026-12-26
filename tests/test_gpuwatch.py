@@ -1258,6 +1258,9 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(self.get("/proxy/10.0.0.32/stats")[0], 200)
 
     def test_history_is_written_and_read_back(self):
+        deadline = time.time() + 5                    # energy needs two samples
+        while time.time() < deadline and not self.hub.remotes["10.0.0.30"].energy_wh >= 0.001:
+            time.sleep(0.05)
         self.hub.save_state()
         with open(self.hub.history_path) as f:
             saved = json.load(f)["machines"]
