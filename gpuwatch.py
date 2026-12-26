@@ -59,7 +59,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
 COLLECTOR_REV = 1
@@ -1937,7 +1937,9 @@ class Remote:
         src = Demo(mode)
         while not self.stopped:
             snap = src.collect()
-            snap.update(hostname=name, version=VERSION, interval=self.hub.interval, services=demo_services(mode))
+            # the demo fleet shows both collector states: all locked and current, except one that is a revision behind
+            snap.update(hostname=name, version=VERSION, interval=self.hub.interval, services=demo_services(mode),
+                        installed=True, rev=COLLECTOR_REV - (1 if mode == "invoke" else 0))
             self._ingest(snap)
             time.sleep(self.hub.interval)
 
