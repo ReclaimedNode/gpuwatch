@@ -866,6 +866,54 @@ vllm:time_to_first_token_seconds_bucket{le="+Inf"} 12
                 got = poll(1080, 0, 0)
                 self.assertEqual((got["tps"], got["prefill_tps"]), (40.0, 0.0))
 
+    # the field names other monitoring tools read from these two; wallet and pool sign-in as a miner might show them
+    SRB = {"rig_name": "r", "miner_version": "4.0.0", "mining_time": 3600, "total_cpu_workers": 0,
+           "gpu_devices": [{"device": "gpu0", "bus_id": 1, "asic_power": 118}, {"device": "gpu1", "bus_id": 2, "asic_power": 122}],
+           "algorithms": [{"name": "pearlhash", "hashrate": {"now": 9, "1min": 9, "1hr": 121e6, "gpu": {"gpu0": 61e6, "gpu1": 62e6, "total": 123e6}, "cpu": {"total": 0}},
+                           "shares": {"accepted": 512, "rejected": 3}, "pool": {"latency": 38, "wallet": "SECRETWALLET"}}]}
+    OZM = {"version": "1.8.7", "wallet": "SECRETWALLET", "devices": [{"power": 100.5}, {"power": 99.5}],
+           "algos": [{"name": "qhash", "total_hashrate": 5e8, "pool_hashrate": 4.9e8, "total_accepted_shares": 40, "total_rejected_shares": 1}]}
+
+    def test_miners(self):
+        # answers the same page for every path, the hardest case for telling it from InvokeAI ("version") and ComfyUI ("devices")
+        for page, kind, power in ((self.SRB, "srbminer", 240.0), (self.OZM, "onezerominer", 200.0)):
+            answer = [(200, json.dumps(page))]
+            with mock.patch.object(gw, "http_get", side_effect=lambda url, want_headers=False, **kw: answer[0] + (({},) if want_headers else ())):
+                r = gw.identify("http://h:1")
+                self.assertEqual((r["kind"], r["version"], r["miner_power"]), (kind, page.get("miner_version") or page["version"], power))
+                self.assertNotIn("SECRETWALLET", json.dumps(r))
+                s = self.services([dict(r, name=gw.service_label(r), port=1, _base="http://h:1")])
+                s._poll()
+                a = s.snapshot()[0]["algos"][0]
+                self.assertEqual((a["hashrate"], a["accepted"], a["rejected"]), (123e6, 512, 3) if kind == "srbminer" else (5e8, 40, 1))
+                answer[0] = (None, "")
+                s._poll()
+                self.assertEqual(s.snapshot()[0]["algos"], [])                # not its last hashrate for ever
+        self.assertEqual(gw.parse_miner(self.SRB)["algos"][0]["gpus"], [[0, 61e6], [1, 62e6]])
+
+    def test_a_miner_page_with_anything_missing_or_odd(self):
+        for j in (None, [], {}, {"algorithms": []}, {"algorithms": [{"name": "x"}]}, {"algos": [{"name": "x"}]}, {"algos": 3}, {"version": "6.9.0"}):
+            self.assertIsNone(gw.parse_miner(j))
+        r = gw.parse_miner({"algorithms": [{"hashrate": {"gpu": None, "now": "12.5"}, "shares": 4}, 7], "gpu_devices": {"a": 1}})
+        self.assertEqual((r["algos"][0]["hashrate"], r["algos"][0]["accepted"], r["miner_power"]), (12.5, None, None))
+        r = gw.parse_miner({"algos": [{"total_hashrate": float("nan"), "total_accepted_shares": -1}], "devices": [{"power": True}]})
+        self.assertEqual((r["algos"][0]["hashrate"], r["algos"][0]["accepted"], r["miner_power"]), (None, None, None))
+
+    def test_miner_ports_are_tried_and_other_high_ports_are_not(self):
+        with mock.patch.object(gw, "KNOWN_PORTS", []), mock.patch.object(gw, "MINER_PORTS", [63002]), \
+                mock.patch.object(gw, "listening_ports", return_value={63002: ("127.0.0.1", ""), 63003: ("127.0.0.1", "")}):
+            self.assertEqual(list(gw.Services._open_ports()), [63002])
+
+    def test_miners_in_metrics_and_summary(self):
+        snaps = [("a", {"hostname": "a", "gpus": [], "services": [dict(gw.parse_miner(self.SRB), name="SRBMiner", port=21550)]}, None),
+                 ("b", {"hostname": "b", "gpus": [], "services": [dict(gw.parse_miner(self.OZM), name="OneZeroMiner", port=3001)]}, None),
+                 ("c", {"hostname": "c", "gpus": [], "services": [dict(gw.parse_miner(self.SRB), name="SRBMiner", port=21550)]}, None)]
+        got = gw.summary_all(snaps)["mining"]
+        self.assertEqual(got, {"pearlhash": {"hashrate": 246e6, "accepted": 1024, "rejected": 6}, "qhash": {"hashrate": 5e8, "accepted": 40, "rejected": 1}})
+        text = gw.prometheus(snaps).decode()
+        self.assertRegex(text, r'gpuwatch_miner_hashrate\{[^}]*algorithm="pearlhash"[^}]*\} 123000000')
+        self.assertIn("# TYPE gpuwatch_miner_shares_rejected_total counter", text)
+
     def test_labels(self):
         label = lambda **f: gw.service_label(dict({"kind": "openai", "models": []}, **f))
         self.assertEqual(label(models=["mlx-community/Kokoro-82M-bf16", "mlx-community/parakeet-tdt-0.6b-v2"]), "Speech (mlx-audio)")
@@ -1048,7 +1096,7 @@ class FakeNtfy:
 class NtfyAlerts(unittest.TestCase):
     def alerts(self, url="https://ntfy.sh/lab-alerts", **env):
         keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": "",
-                "GPUWATCH_ALERT_GPU_LOST": "", "GPUWATCH_ALERT_FAN": ""}
+                "GPUWATCH_ALERT_GPU_LOST": "", "GPUWATCH_ALERT_FAN": "", "GPUWATCH_ALERT_MINER": "", "GPUWATCH_ALERT_REJECTED_PERCENT": ""}
         with mock.patch.dict(os.environ, dict(keep, **env)), mock.patch("sys.stderr"):
             return gw.Alerts(None, url, start=False)
 
@@ -1110,6 +1158,31 @@ class NtfyAlerts(unittest.TestCase):
         # after the hub takes three as this machine's normal, the alert clears
         self.assertEqual([t for _, t in self.play(self.alerts(), [(300, short), (300, self.rig(3, 3))])],
                          ["rig lost a GPU", "rig has all its GPUs again"])
+
+    @staticmethod
+    def miner(rate=1e6, acc=100, rej=0, algos=True):
+        a = [{"name": "qhash", "hashrate": rate, "accepted": acc, "rejected": rej}] if algos else []
+        return {"hostname": "rig", "host": {}, "gpus": [], "services": [{"kind": "onezerominer", "port": 3001, "algos": a}]}
+
+    def test_a_miner_that_stopped(self):
+        on, zero, none = self.miner(), self.miner(0), {"hostname": "rig", "host": {}, "gpus": [], "services": []}
+        for dead in (zero, self.miner(algos=False), none):
+            got = self.play(self.alerts(), [(60, on), (400, dead), (300, on)])
+            self.assertEqual([t for _, t in got], ["rig stopped mining", "rig is mining again"])
+            self.assertEqual(self.play(self.alerts(), [(60, on), (240, dead), (60, on)]), [])           # a restart is not an alert
+        self.assertEqual(self.play(self.alerts(), [(900, none)]), [])                                   # never mined
+        self.assertEqual(self.play(self.alerts(), [(900, zero)]), [])                                   # still building its first tables
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_MINER="0"), [(60, on), (900, zero)]), [])
+
+    def test_rejected_shares(self):
+        good = [(60, self.miner(acc=100 + 10 * i, rej=0)) for i in range(40)]
+        bad = [(60, self.miner(acc=500, rej=5 * i)) for i in range(20)]
+        self.assertEqual(self.play(self.alerts(), good), [])
+        self.assertEqual([t for _, t in self.play(self.alerts(), good + bad)], ["rig: many rejected shares"])
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_REJECTED_PERCENT="0"), good + bad), [])
+        self.assertEqual(self.play(self.alerts(), [(300, self.miner(acc=0, rej=900))]), [])             # from before the hub looked
+        fixed = [(60, self.miner(acc=20 * i, rej=0)) for i in range(20)]                                # restarted: counters from zero
+        self.assertEqual([t for _, t in self.play(self.alerts(), good + bad + fixed)], ["rig: many rejected shares", "rig: shares are accepted again"])
 
     def test_a_fan_that_stopped(self):
         ok, dead = self.rig(), self.rig(fan=0, temp=82)
