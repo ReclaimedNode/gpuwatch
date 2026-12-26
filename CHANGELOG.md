@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.9.0
+
+The collector changed: locked machines show `Collector needs updating` until you run the new update command. They keep working in between.
+
+### Added
+- **Mining stats from SRBMiner-MULTI and OneZeroMiner**: hashrate per algorithm, accepted and rejected shares and hashrate per watt on the card and in the detail window, a `HASHRATE` column in the table, totals per algorithm, `gpuwatch_miner_*` in Prometheus and `mining` in `/api/summary`. SRBMiner needs `--api-enable`. Read only, and wallet addresses are not collected. Built from the field names other open-source tools read; **not yet tested on a live rig**.
+- **Alerts for miners**: a machine that was mining and has had no hashrate for 5 minutes (`GPUWATCH_ALERT_MINER=0` turns it off), and 10% or more rejected shares over half an hour (`GPUWATCH_ALERT_REJECTED_PERCENT`).
+- **Update all collectors**: under **Manage machines**, one command that updates the collector on every locked machine that is behind, with your own SSH login and sudo. `gpuwatch-account.sh update` does the same for one machine.
+
+### Fixed
+- Running the account script again on a machine left the old collector running until the hub's next reconnect. It is now restarted right away.
+
 ## 2.8.0
 
 For people with many machines. Nothing changes for a small fleet, and the collector is unchanged: locked machines need no update.

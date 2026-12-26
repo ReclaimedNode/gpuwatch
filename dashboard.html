@@ -269,12 +269,20 @@
   <div class="hubkey">
   <div><span class="c">Hub public key</span> <span class="d">— authorize it on each machine for the SSH user the hub logs in as</span></div>
   <pre id="pubkey"></pre>
-  <div class="row"><label><input type="checkbox" id="lockMode"> <span class="c">Locked</span> <span class="d">— keep the collector on the machine, so the hub's key can only start it and can't send code. Run the command again after a gpuwatch update.</span></label></div>
+  <div class="row"><label><input type="checkbox" id="lockMode"> <span class="c">Locked</span> <span class="d">— keep the collector on the machine, so the hub's key can only start it and can't send code. When an update changes the collector, one command below updates them all.</span></label></div>
   <div class="row" id="dedRow" hidden><label><input type="checkbox" id="dedMode"> <span class="c">Dedicated account</span> <span class="d">— also create the account <b id="dedUser"></b> on the machine for the hub alone (no admin rights, no password), locked. Needs sudo there.</span></label></div>
   <div class="row"><label><input type="checkbox" id="hubLocal"> <span class="d">this machine is the one the hub runs on (Docker connects from 172.16.0.0/12)</span></label></div>
   <div class="d" id="authHelp"></div>
   <pre id="authCmd"></pre>
   <div class="row"><button id="copyCmd">Copy command</button><button id="copyKey">Copy key</button><span id="copied" class="g"></span></div>
+  <div id="updBox" hidden>
+    <div><span class="c">Update all collectors</span> <span class="d" id="updInfo"></span></div>
+    <div id="updForm" hidden>
+      <div class="row"><span class="d">your own login on the machines</span> <input id="updUser" class="pinname" placeholder="e.g. admin" autocomplete="off" spellcheck="false" aria-label="your own login on the machines"> <button id="copyUpd">Copy command</button><span id="copiedUpd" class="g"></span></div>
+      <pre id="updCmd"></pre>
+      <div class="d">Paste it once on a computer that can SSH to the machines as that login, such as your Mac. It visits them one after the other, replaces only the collector (checked against this hub's SHA-256) and lists any machine it could not update. A machine may ask for your password. The hub can't do this for you, on purpose: its key may start the collector on a locked machine, not replace it. The command works for up to an hour; reload this page for a fresh one.</div>
+    </div>
+  </div>
   <div class="d">Macs: turn on System Settings → General → Sharing → Remote Login. Optional, for GPU clock/power on Macs (allows only this exact command):</div>
   <pre id="sudoCmd"></pre>
   <div><span class="c">API token</span> <span class="d">— for Prometheus (/metrics) and the Homepage widget (/api/summary), sent as "Authorization: Bearer &lt;token&gt;"</span></div>
@@ -340,6 +348,28 @@
     const tps = (j.services || []).reduce((a, x) => a + (x.tps || 0), 0);
     return {power: pows.length ? pows.reduce((a, b) => a + b, 0) : null, tps};
   }
+  // ---------- mining programs ----------
+  const isMiner = s => s.kind === 'srbminer' || s.kind === 'onezerominer';
+  function fmtHash(v){
+    if (v == null) return 'N/A';
+    const u = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s'];
+    let i = 0; while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+    return (v >= 100 || (i === 0 && Number.isInteger(v)) ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + u[i];
+  }
+  // {algorithm: H/s}: hashrates of different algorithms are never added up
+  function hashOf(j, into){
+    const o = into || {};
+    for (const s of j.services || []) if (isMiner(s)) for (const a of s.algos) o[a.name] = (o[a.name] || 0) + (a.hashrate || 0);
+    return o;
+  }
+  const hashTxt = o => Object.entries(o).map(([k, v]) => `${esc(k)} ${fmtHash(v)}`).join(' · ');
+  // hashrate per watt, from the power the miner reports or else the GPUs' own; not when two algorithms share the cards
+  function hashEff(j, power){
+    const h = Object.values(hashOf(j)), ms = (j.services || []).filter(isMiner);
+    const mp = ms.every(s => s.miner_power > 0) ? ms.reduce((a, s) => a + s.miner_power, 0) : power;
+    return h.length === 1 && h[0] > 0 && mp > 0 ? fmtHash(h[0] / mp) + ' per W' : null;
+  }
+  const sharesTxt = a => a.accepted == null && a.rejected == null ? '' : `${Math.round(a.accepted || 0)} accepted${a.rejected ? ` / ${Math.round(a.rejected)} rejected` : ''}`;
   // write only when the content changed, so a refresh leaves everything else (scroll position, selection, hover) alone
   function setHTML(el, html){ if (el && el._h !== html) { el.innerHTML = html; el._h = html; } }
   function setText(el, t){ t = String(t); if (el && el._t !== t) { el.textContent = t; el._t = t; } }
@@ -394,6 +424,11 @@
       loaded: (Array.isArray(s.loaded) ? s.loaded : []).slice(0, 50).map(x => strOr(x, 200)),
       running: numOr(s.running), queued: numOr(s.queued), tps: numOr(s.tps),
       busy: !!s.busy, no_metrics: !!s.no_metrics, auth: !!s.auth, pinned: !!s.pinned, cameras: intOr(s.cameras, null), fps: numOr(s.fps),
+      algos: (Array.isArray(s.algos) ? s.algos : []).slice(0, 4).map(a => (a = a || {}, {
+        name: strOr(a.name, 40), hashrate: numOr(a.hashrate), hashrate_1h: numOr(a.hashrate_1h), pool_hashrate: numOr(a.pool_hashrate),
+        accepted: numOr(a.accepted), rejected: numOr(a.rejected), latency_ms: numOr(a.latency_ms),
+        gpus: (Array.isArray(a.gpus) ? a.gpus : []).slice(0, 64).map(x => Array.isArray(x) ? [intOr(x[0], 0), numOr(x[1])] : [0, null])})),
+      miner_power: numOr(s.miner_power), uptime: numOr(s.uptime),
       prefill_tps: numOr(s.prefill_tps), kv_cache: numOr(s.kv_cache), ttft_p50: numOr(s.ttft_p50), ttft_p95: numOr(s.ttft_p95)}));
     return o;
   }
@@ -477,6 +512,30 @@
               + ' The download code in the command stops working within the hour.'
               : 'It starts python3 with the collector the hub sends, so whoever holds the hub\'s key can run code as this account: use an account without sudo, or tick Locked.') +
       (S.hubIp ? '' : ' Set GPUWATCH_HUB_IP to limit the key to the hub\'s address.');
+  }
+  // One command that updates the collector on every locked machine that is behind. It runs with the person's own SSH
+  // login and sudo, not the hub's key: a hub that could replace the collector could run anything on the machine.
+  function updateCmd(login, list){
+    // in single quotes on the local side, so everything in it is left for the machine's shell
+    const remote = `f=$(mktemp) && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/setup.sh -o "$f" && ` +
+      `python3 -c "import hashlib,pathlib,sys; sys.exit(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2])" "$f" ${S.setupSha} && ` +
+      `sudo bash "$f" update --origin ${location.origin} --code ${S.installCode} --account `;
+    return `R='${remote}'; bad=; gwu(){ echo; echo "== $1"; ssh -t -p "$2" "${login}@$1" "$R$3" || bad="$bad $1"; }; ` +
+      list.map(m => `gwu ${m.host} ${m.port} ${m.user}`).join('; ') + `; echo; [ -z "$bad" ] && echo "All updated." || echo "Not updated:$bad"`;
+  }
+  function targetParts(t){
+    const m = /^(?:([A-Za-z0-9_][\w.-]*)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][\w.-]*)(?::(\d{1,5}))?$/.exec(t);
+    return m && {user: m[1] || S.sshUser, host: m[2].replace(/[\[\]]/g, ''), port: m[3] || '22'};
+  }
+  function showUpdate(){
+    const locked = S.hosts.filter(h => S.data[h] && S.data[h].ok && S.data[h].j && S.data[h].j.installed);
+    const behind = locked.filter(h => S.data[h].j.rev !== S.collectorRev);
+    document.getElementById('updBox').hidden = !locked.length || !S.setupSha;
+    document.getElementById('updForm').hidden = !behind.length;
+    setText(document.getElementById('updInfo'), behind.length ? `— ${behind.length} of ${locked.length} locked machines need it` : '— every locked machine is current');
+    const login = document.getElementById('updUser').value.trim(), ok = /^[A-Za-z0-9_][\w.-]{0,63}$/.test(login);
+    document.getElementById('copyUpd').disabled = !ok;
+    setText(document.getElementById('updCmd'), !behind.length ? '' : ok ? updateCmd(login, behind.map(targetParts).filter(Boolean)) : 'Type your login first.');
   }
   async function loadHosts(){
     try {
@@ -725,7 +784,7 @@
     // keeps its own copy, so only that can fall behind; elsewhere the hub sends its own every time.
     const behind = j && j.installed && j.rev !== S.collectorRev;
     const col = !j ? '' : behind
-      ? `<span class="col r" title="The collector installed on this machine (from v${esc(j.version)}) is older than this hub's. It keeps working; run the command from Manage machines on the machine again to update it.">Collector needs updating</span>`
+      ? `<span class="col r" title="The collector installed on this machine (from v${esc(j.version)}) is older than this hub's. It keeps working; Manage machines has one command that updates every machine.">Collector needs updating</span>`
       : `<span class="col g" title="${j.installed ? 'The collector installed on this machine is the one this hub would send.' : 'The hub sends its own collector to this machine every time it connects.'}">Collector current</span>`;
     e.st.innerHTML = d.ok
       ? `<span class="g">●</span> online <span class="d">${Math.round(d.ms)} ms</span>${col}`
@@ -753,16 +812,17 @@
       ? gpus.map(g => `<div class="dev">${devLines(g, j.kind)}</div>`).join('')
       : `<div class="dev d">${j.kind === 'error' ? 'collector error: ' + esc(j.error) : 'No supported GPU found on this machine (CPU and RAM only).'}</div>`) +
       (j.cpu ? `<div class="dev cpudev">${cpuLines(j.cpu, j.host || {}, Math.floor((e.devs.clientWidth || 600) / 7.9))}</div>` : ''));
-    const nn = nodeNow(j), eff = fmtEff(nn.tps, nn.power);
+    const nn = nodeNow(j), eff = fmtEff(nn.tps, nn.power), heff = hashEff(j, nn.power);
     setHTML(e.eff, (j.energy_wh == null && nn.power == null) ? '' :
       `GPU power <b>${nn.power == null ? 'N/A' : Math.round(nn.power) + ' W'}</b>` +
       (j.energy_wh != null ? ` · energy <b>${fmtWh(j.energy_wh)}</b> since ${esc(sinceDay(j.energy_since))}` : '') +
-      (nn.tps > 0 ? ` · <b>${nn.tps.toFixed(1)} tok/s</b>` : '') + (eff ? ` · efficiency <b>${eff}</b>` : ''));
+      (nn.tps > 0 ? ` · <b>${nn.tps.toFixed(1)} tok/s</b>` : '') + (eff ? ` · efficiency <b>${eff}</b>` : '') +
+      (heff ? ` · mining efficiency <b>${heff}</b>` : ''));
     e.note.textContent = (j.kind === 'apple'
       ? 'Apple Silicon has no per-process GPU memory accounting: processes below are the top users of unified memory (footprint).' +
         (j.power_metrics ? '' : '  Clock/power need powermetrics: run as root, or allow passwordless sudo for /usr/bin/powermetrics (see README).') + '\n'
       : '') + (j.installed ? (j.rev === S.collectorRev ? `Collector: installed on this machine and up to date, locked: the hub's key can only start it.`
-                                                              : `Collector: installed on this machine (from v${j.version}) and locked, but older than this hub's: run the command from Manage machines on it again.`)
+                                                              : `Collector: installed on this machine (from v${j.version}) and locked, but older than this hub's: Manage machines has one command that updates every machine.`)
                            : 'Collector: sent by the hub each time (not locked, see Manage machines).');
 
     // charts
@@ -829,6 +889,10 @@
         const busy = s.busy || (s.running || 0) > 0;
         cls += busy ? ' busy' : '';
         body = `${s.version ? esc(s.version) + ' ' : ''}${port} · ${busy ? 'generating' : 'idle'}${s.queued ? ' · ' + n(s.queued) + ' queued' : ''}`;
+      } else if (isMiner(s)) {
+        const on = s.algos.some(a => a.hashrate > 0);
+        cls += on ? ' busy' : ' warn';
+        body = `${port} · ` + (s.algos.length ? s.algos.map(a => `${esc(a.name)} ${fmtHash(a.hashrate)}${sharesTxt(a) ? ' · ' + sharesTxt(a) : ''}`).join(' + ') : 'not answering');
       } else {
         const models = s.loaded && s.loaded.length ? s.loaded : (s.models || []);
         const m = models.length ? esc(shortModel(models[0])) + (models.length > 1 ? ` <i>+${models.length - 1}</i>` : '') : '';
@@ -883,19 +947,22 @@
     if (hot) out.push(['y', `${hot} GPU${hot > 1 ? 's' : ''} at 85°C or more`]);
     if (j.host.pressure === 'critical') out.push(['r', 'almost out of memory']);
     else if (j.host.pressure === 'warning') out.push(['y', 'short of memory']);
+    if (j.services.some(s => isMiner(s) && !s.algos.some(a => a.hashrate > 0))) out.push(['r', 'miner has no hashrate']);
     if (j.installed && j.rev !== S.collectorRev) out.push(['y', 'collector needs updating']);
     return out;
   }
 
   // ---------- table view: one row per machine ----------
   const COLS = [['st', ''], ['name', 'MACHINE'], ['gpus', 'GPUS'], ['util', 'GPU %'], ['mem', 'MEM %'], ['temp', 'HOTTEST'],
-                ['fan', 'FAN %'], ['power', 'POWER'], ['notes', 'NEEDS ATTENTION']];
+                ['fan', 'FAN %'], ['power', 'POWER'], ['hash', 'HASHRATE'], ['notes', 'NEEDS ATTENTION']];
   function rowOf(h){
     const d = S.data[h] || {}, j = d.ok ? d.j : null, probs = problems(h);
     const r = {h, name: (d.j && d.j.hostname) || h, probs, waiting: !d.ok && (!d.err || d.err === 'connecting'), on: !!j,
                st: !j ? (d.err && d.err !== 'connecting' ? 2 : 1) : probs.some(p => p[0] === 'r') ? 2 : probs.length ? 1 : 0,
-               notes: probs.length, gpus: null, util: null, mem: null, temp: null, fan: null, power: null};
+               notes: probs.length, gpus: null, util: null, mem: null, temp: null, fan: null, power: null, hash: null};
     if (!j) return r;
+    const ho = hashOf(j);
+    if (Object.keys(ho).length) { r.hash = Math.max(...Object.values(ho)); r.hashes = hashTxt(ho); }
     const g = j.gpus, nums = k => g.map(x => x[k]).filter(v => v != null);
     const u = nums('util'), t = nums('temp'), f = nums('fan'), p = nums('power');
     const used = g.reduce((a, x) => a + (x.mem_used || 0), 0), tot = g.reduce((a, x) => a + (x.mem_total || 0), 0);
@@ -932,7 +999,8 @@
       });
     }
     const num = (v, unit) => v == null ? '<span class="d">–</span>' : Math.round(v) + (unit || '');
-    const head = COLS.map(([k, label]) => `<th data-k="${k}"${S.sort && S.sort[0] === k ? ' class="on"' : ''}>${label}${S.sort && S.sort[0] === k ? (S.sort[1] > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
+    const mining = S.hosts.some(h => S.data[h] && S.data[h].ok && S.data[h].j && S.data[h].j.services.some(isMiner));   // the column is there only when something mines
+    const head = COLS.filter(c => mining || c[0] !== 'hash').map(([k, label]) => `<th data-k="${k}"${S.sort && S.sort[0] === k ? ' class="on"' : ''}>${label}${S.sort && S.sort[0] === k ? (S.sort[1] > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
     const body = rows.slice(0, 1024).map(r => {
       const temp = r.temp == null ? num(null) : `<span class="${r.temp >= 85 ? 'r' : r.temp >= 75 ? 'y' : 'g'}">${Math.round(r.temp)}°C</span>`;
       const gp = r.gpus == null ? num(null) : (r.expected && r.gpus < r.expected ? `<span class="r">${r.gpus} of ${r.expected}</span>` : String(r.gpus));
@@ -940,7 +1008,7 @@
       const notes = r.waiting ? '<span class="d">connecting…</span>' : r.probs.map(([c, t]) => `<span class="${c}">${esc(t)}</span>`).join('<span class="d"> · </span>');
       return `<tr data-h="${esc(r.h)}"${r.on ? '' : ' class="off"'}><td>${canDrag() ? '<span class="grip" draggable="true" title="drag to reorder">⠿</span>' : ''}<span class="dot${r.st === 2 ? ' r' : r.st === 1 ? ' y' : ''}"></span></td>` +
         `<td><b>${esc(r.name)}</b>${r.name !== r.h ? ` <span class="d">${esc(r.h)}</span>` : ''}</td><td>${gp}</td><td>${num(r.util, '%')}</td><td>${num(r.mem, '%')}</td>` +
-        `<td>${temp}</td><td>${fan}</td><td>${num(r.power, ' W')}</td><td>${notes}</td></tr>`;
+        `<td>${temp}</td><td>${fan}</td><td>${num(r.power, ' W')}</td>${mining ? `<td>${r.hashes || num(null)}</td>` : ''}<td>${notes}</td></tr>`;
     }).join('');
     setHTML(box, `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>` +
       `<div class="more">${S.onlyProblems ? `${rows.length} of ${all} machines need attention` : `${all} machines, ${bad} need${bad === 1 ? 's' : ''} attention`} · click a row for its details, a column to sort · ` +
@@ -955,7 +1023,9 @@
   }
 
   function renderTotals(){
+    if (!document.getElementById('keyPanel').hidden) showUpdate();
     const box = document.getElementById('totals');
+    const coins = {};
     let on = 0, gpus = 0, used = 0, tot = 0, pw = 0, pwKnown = false, run = 0, que = 0, tps = 0, wh = 0, whKnown = false, since = 0;
     for (const h of S.hosts) {
       const d = S.data[h];
@@ -965,6 +1035,7 @@
         gpus++; used += g.mem_used || 0; tot += g.mem_total || 0;
         if (g.power != null) { pw += g.power; pwKnown = true; }
       }
+      hashOf(d.j, coins);
       for (const s of d.j.services || []) { run += s.running || 0; que += s.queued || 0; tps += s.tps || 0; }
       if (d.j.energy_wh != null) { wh += d.j.energy_wh; whKnown = true; if (d.j.energy_since && (!since || d.j.energy_since < since)) since = d.j.energy_since; }
     }
@@ -978,6 +1049,7 @@
         `<span style="font-size:11px;color:var(--dim)">${gi1(Math.max(0, tot - used))} free · ${pct}%</span></div>` +
       `<div class="t"><span>GPU POWER</span><span>${pwKnown ? Math.round(pw) + ' W' : 'N/A'}</span></div>` +
       (whKnown ? `<div class="t" title="GPU energy counted by the hub since ${esc(sinceDay(since))}"><span>GPU ENERGY</span><span>${fmtWh(wh)}</span></div>` : '') +
+      Object.keys(coins).slice(0, 4).map(k => `<div class="t" title="all machines mining ${esc(k)}"><span>MINING ${esc(k.toUpperCase())}</span><span>${fmtHash(coins[k])}</span></div>`).join('') +
       `<div class="t"><span>REQUESTS</span><span>${Math.round(run)} running${que ? ' · ' + Math.round(que) + ' queued' : ''}</span></div>` +
       `<div class="t"><span>GENERATING</span><span>${tps ? tps.toFixed(1) + ' tok/s' : '—'}</span></div>` +
       `<div class="t" title="tokens per second for each watt the GPUs draw"><span>EFFICIENCY</span><span>${fmtEff(tps, pwKnown ? pw : 0) || '—'}</span></div>`;
@@ -1411,6 +1483,15 @@
       if (s.cameras != null) add('Cameras · fps', esc(s.cameras) + ' · ' + (s.fps == null ? '–' : esc(s.fps)));
       if (s.auth) add('Status', 'API key needed');
       if (s.no_metrics) add('Live numbers', 'needs --metrics');
+      for (const a of s.algos) {
+        add(esc(a.name || 'Hashrate'), fmtHash(a.hashrate) + (a.hashrate_1h ? ` <span class="d">(1 h ${fmtHash(a.hashrate_1h)})</span>` : ''));
+        if (a.pool_hashrate != null) add('By accepted shares', fmtHash(a.pool_hashrate));
+        if (sharesTxt(a)) add('Shares', sharesTxt(a));
+        if (a.latency_ms != null) add('Pool latency', Math.round(a.latency_ms) + ' ms');
+        for (const [i, v] of a.gpus) add(`<span title="the miner's own numbering">miner GPU ${i}</span>`, fmtHash(v));
+      }
+      if (isMiner(s) && !s.algos.length) add('Status', 'not answering');
+      if (s.uptime != null) add('Mining for', s.uptime >= 86400 ? (s.uptime / 86400).toFixed(1) + ' days' : s.uptime >= 3600 ? (s.uptime / 3600).toFixed(1) + ' h' : Math.round(s.uptime / 60) + ' min');
       return rows.join('');
     }).join('') || `<div class="h"><span>No services detected</span><b></b></div>`;
 
@@ -1463,7 +1544,9 @@
       body.scrollTop = scroll;
     }
     const r = w.r;
-    setHTML(r.big, `${reported ? tps.toFixed(1) : '—'}<small>${reported ? 'tok/s' : (llm.length ? 'not reported by these servers' : 'no model server found')}</small>`);
+    const hs = Object.entries(hashOf(j));
+    if (!llm.length && hs.length) { const [n, u] = fmtHash(hs[0][1]).split(' '); setHTML(r.big, `${n}<small>${u} ${esc(hs[0][0])}${hs.length > 1 ? ' +' + (hs.length - 1) : ''}</small>`); }
+    else setHTML(r.big, `${reported ? tps.toFixed(1) : '—'}<small>${reported ? 'tok/s' : (llm.length ? 'not reported by these servers' : 'no model server found')}</small>`);
     setText(r.pre, llm.some(s => s.prefill_tps != null) ? pre.toFixed(1) + ' tok/s' : '–');
     setText(r.dec, reported ? tps.toFixed(1) + ' tok/s' : '–');
     setText(r.ttft, p50.length ? fmtMs(Math.min(...p50)) : '–');
@@ -1506,7 +1589,7 @@
       setText(r.memtxt, `${fmtGB(used)} / ${fmtGB(tot)}`); setW(r.membar, pct(used, tot));
       setText(r.powtxt, pw ? Math.round(pw) + (pl ? ' / ' + Math.round(pl) : '') + ' W' : 'N/A'); setW(r.powbar, pl ? pct(pw, pl) : 0);
       setText(r.entxt, j.energy_wh == null ? 'N/A' : fmtWh(j.energy_wh) + ' since ' + sinceDay(j.energy_since));
-      setText(r.efftxt, fmtEff(tps, pw) || '–');
+      setText(r.efftxt, fmtEff(tps, pw) || hashEff(j, pw) || '–');
     }
     setText(r.psum, `PROCESSES (${(j.procs || []).length})`);
     setHTML(r.ptb, (j.procs || []).map(p => `<tr><td>${esc(p.pid)}</td><td>${esc(p.user)}</td><td>${p.dev == null ? '-' : esc(p.dev)}</td><td>${fmtGB(p.gpu_mem != null ? p.gpu_mem : p.host_mem)}</td><td>${p.cpu == null ? '–' : Math.round(p.cpu) + '%'}</td><td title="${esc(p.command)}">${esc(p.command)}</td></tr>`).join(''));
@@ -1629,7 +1712,7 @@
       ['pinName', 'pinUrl', 'pinKey'].forEach(id => document.getElementById(id).value = '');
       savePins(pins);
     };
-    const setManage = on => { kp.hidden = !on; document.body.classList.toggle('manage', on); mb.classList.toggle('on', on); if (on) renderPins();
+    const setManage = on => { kp.hidden = !on; document.body.classList.toggle('manage', on); mb.classList.toggle('on', on); if (on) { renderPins(); showUpdate(); }
                               mb.textContent = on ? 'Done' : 'Manage machines'; if (on) inp.focus(); };
     mb.onclick = () => setManage(kp.hidden);
     if (!S.hosts.length) setManage(true);
@@ -1640,6 +1723,13 @@
       const c = document.getElementById('copied'); c.textContent = 'copied'; setTimeout(() => c.textContent = '', 1500);
     };
     document.getElementById('copyCmd').onclick = () => copy(document.getElementById('authCmd').textContent);
+    const uu = document.getElementById('updUser');
+    uu.value = store.get('updUser', '') || '';
+    uu.oninput = () => { store.set('updUser', uu.value.trim()); showUpdate(); };
+    document.getElementById('copyUpd').onclick = async () => {
+      await copy(document.getElementById('updCmd').textContent);
+      const c = document.getElementById('copiedUpd'); c.textContent = 'copied'; setTimeout(() => c.textContent = '', 1500);
+    };
     document.getElementById('copyTok').onclick = () => copy(S.apiToken || '');
     document.getElementById('ntfyTest').onclick = ev => testNtfy(ev.target);
     document.getElementById('logoutBtn').onclick = async () => {

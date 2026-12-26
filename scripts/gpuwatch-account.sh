@@ -7,6 +7,9 @@
 #   sudo bash gpuwatch-account.sh install --origin <hub address> --code <download code> [--same-host]
 #       create the account the hub signs in as, put the collector in its home (downloaded from the hub and
 #       checked against the hub's checksum) and authorize the hub's key to start that collector and nothing else
+#   sudo bash gpuwatch-account.sh update --origin <hub address> --code <download code> [--account <name>]
+#       after a gpuwatch update: replace the collector on a machine that already has it, and nothing else (no
+#       account, key or sudo rule is touched). The dashboard makes one command that does this on every machine
 #   sudo bash gpuwatch-account.sh cleanup
 #       once the hub signs in with the new account: take the hub's key away from every other account on this
 #       machine (and, on a Mac, the old powermetrics rule)
@@ -28,6 +31,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --origin) ORIGIN="${2:-}"; shift 2 ;;
     --code) CODE="${2:-}"; shift 2 ;;
+    --account) ACCOUNT="${2:-}"; shift 2 ;;
     --same-host) SAME_HOST=1; shift ;;
     *) echo "gpuwatch-account: unknown option $1" >&2; exit 1 ;;
   esac
@@ -69,12 +73,36 @@ create_account() {
   say "created account $ACCOUNT (no admin rights, no usable password)"
 }
 
+download_collector() {   # $1: where to put it. Checked against the hub's checksum
+  [ -n "$ORIGIN" ] && [ -n "$CODE" ] || die "--origin and --code are needed to download the collector: copy the whole command from the dashboard"
+  curl -fsS -H "Authorization: Bearer $CODE" "$ORIGIN/collector.py" -o "$1" || { rm -f "$1"; die "could not download the collector from $ORIGIN (the code in the command is good for an hour: copy a fresh one)"; }
+  [ "$(sha_of "$1")" = "$SHA256" ] || { rm -f "$1"; die "the downloaded collector does not match the hub's checksum; nothing was changed"; }
+}
+
+# The account owns ~/.gpuwatch, so root must not write through it: a link planted there would lead anywhere. The
+# file is handed over on stdin and the account itself puts it in place, in one step.
+put_collector() {        # $1: the checked file, $2: the account's home
+  (cd / && sudo -u "$ACCOUNT" -H sh -c 'umask 077 && mkdir -p "$1/.gpuwatch" && cat > "$1/.gpuwatch/new.py" && mv -f "$1/.gpuwatch/new.py" "$1/.gpuwatch/gpuwatch.py"' sh "$2") < "$1" \
+    || die "could not write the collector in $2/.gpuwatch"
+}
+
+restart_collector() {    # a collector that is running keeps its old code; the hub starts the new one within seconds
+  pkill -u "$ACCOUNT" -f 'gpuwatch\.py --stream --installed' 2>/dev/null || true
+}
+
+update_collector() {
+  local h tmp; have || die "there is no account $ACCOUNT on this machine"
+  h="$(home_of "$ACCOUNT")"
+  [ -f "$h/.gpuwatch/gpuwatch.py" ] || die "$ACCOUNT has no collector on this machine: run install first"
+  if [ "$(sha_of "$h/.gpuwatch/gpuwatch.py")" = "$SHA256" ]; then say "the collector is already the hub's"; restart_collector; return; fi
+  tmp="$(mktemp)"; download_collector "$tmp"; put_collector "$tmp" "$h"; rm -f "$tmp"
+  self_test; restart_collector
+  say "collector updated"
+}
+
 install_collector() {
   local h tmp; h="$(home_of "$ACCOUNT")"; [ -d "$h" ] || die "$ACCOUNT has no home folder ($h)"
-  [ -n "$ORIGIN" ] && [ -n "$CODE" ] || die "--origin and --code are needed to download the collector: copy the whole command from the dashboard"
-  tmp="$(mktemp)"
-  curl -fsS -H "Authorization: Bearer $CODE" "$ORIGIN/collector.py" -o "$tmp" || { rm -f "$tmp"; die "could not download the collector from $ORIGIN (the code in the command is good for an hour: copy a fresh one)"; }
-  [ "$(sha_of "$tmp")" = "$SHA256" ] || { rm -f "$tmp"; die "the downloaded collector does not match the hub's checksum; nothing was changed"; }
+  tmp="$(mktemp)"; download_collector "$tmp"
   install -d -m 700 -o "$ACCOUNT" "$h/.gpuwatch" "$h/.ssh"
   install -m 600 -o "$ACCOUNT" "$tmp" "$h/.gpuwatch/gpuwatch.py"; rm -f "$tmp"
   # the hub's key: only from the hub, no terminal, no forwarding, and only this command
@@ -120,8 +148,12 @@ others_with_key() {   # authorized_keys files of other accounts that still hold 
 case "$MODE" in
   install)
     echo "gpuwatch: dedicated account on $(hostname)"
-    create_account; install_collector; self_test
+    create_account; install_collector; self_test; restart_collector
     say "done. If another account here still holds the hub's key, it keeps it until you run: sudo bash $0 cleanup"
+    ;;
+  update)
+    echo "gpuwatch: updating the collector on $(hostname)"
+    update_collector
     ;;
   cleanup)
     echo "gpuwatch: removing the hub's key from other accounts on $(hostname)"
@@ -144,5 +176,5 @@ case "$MODE" in
     else say "account $ACCOUNT: no"; fi
     o="$(others_with_key)"; [ -n "$o" ] && say "other accounts still holding the hub's key: $(echo $o)" || say "other accounts holding the hub's key: none"
     ;;
-  *) die "usage: sudo bash $0 install | cleanup | status" ;;
+  *) die "usage: sudo bash $0 install | update | cleanup | status" ;;
 esac

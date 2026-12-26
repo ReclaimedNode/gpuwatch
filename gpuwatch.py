@@ -61,10 +61,10 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
-COLLECTOR_REV = 1
+COLLECTOR_REV = 2
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -989,6 +989,7 @@ class Demo:
 # pinned services may only point at the machine itself (no fetching other hosts through it)
 LOCAL_URL_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:/[\w./-]*)?$")
 KNOWN_PORTS = [8000, 8001, 8002, 8003, 8080, 8081, 8188, 8880, 8881, 9090, 11434, 1234, 7860, 8096, 32400]
+MINER_PORTS = [21550, 3001, 63002]     # SRBMiner-MULTI, OneZeroMiner, OneZeroMiner's HiveOS package
 SKIP_PORTS = {22, 25, 53, 80, 111, 139, 443, 445, 548, 631, 2049, 3306, 5353, 5432, 5900, 6379, 9100, 9180}
 if sys.platform == "darwin":
     SKIP_PORTS |= {3283, 5000, 7000, 49152}   # Apple Remote Desktop, AirPlay Receiver (5000/7000)
@@ -1022,7 +1023,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 KIND_LABEL = {"vllm": "vLLM", "mlxserve": "mlx-serve", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
               "invokeai": "InvokeAI", "comfyui": "ComfyUI", "plex": "Plex", "jellyfin": "Jellyfin", "frigate": "Frigate",
-              "custom": "service"}
+              "srbminer": "SRBMiner", "onezerominer": "OneZeroMiner", "custom": "service"}
+MINERS = ("srbminer", "onezerominer")
 
 
 def http_get(url, timeout=0.8, key=None, limit=4000000, want_headers=False):
@@ -1164,6 +1166,51 @@ def listening_ports():
     return ports
 
 
+def parse_miner(j):
+    """The stats page of SRBMiner-MULTI or OneZeroMiner -> {kind, version, algos, miner_power, uptime}, or None.
+
+    Neither program documents its JSON; the names are the ones other monitoring tools read. Everything is
+    optional, and only the fields named here are taken: the page can also hold the wallet and pool sign-in.
+    Hashrates are in H/s.
+    """
+    if not isinstance(j, dict):
+        return None
+    dicts = lambda v: [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+    sub = lambda d, k: d[k] if isinstance(d.get(k), dict) else {}
+
+    def val(v):
+        v = num(v) if isinstance(v, str) else fnum(v)
+        return v if v is not None and math.isfinite(v) and v >= 0 else None
+
+    def total(items, key):
+        vals = [v for v in (val(x.get(key)) for x in items) if v is not None]
+        return round(sum(vals), 1) if vals else None
+    srb = [a for a in dicts(j.get("algorithms")) if isinstance(a.get("hashrate"), dict)]
+    if srb:
+        algos = []
+        for a in srb[:4]:
+            hr = a["hashrate"]
+            parts = [v for v in (val(sub(hr, k).get("total")) for k in ("gpu", "cpu")) if v is not None]
+            now = sum(parts) if parts else next((v for v in (val(hr.get("now")), val(hr.get("1min"))) if v is not None), None)
+            cards = [(int(m.group(1)), val(v)) for m, v in ((re.match(r"^gpu(\d{1,3})$", str(k)), v) for k, v in sub(hr, "gpu").items()) if m]
+            shares, pool = sub(a, "shares"), sub(a, "pool")
+            algos.append({"name": str(a.get("name") or "")[:40], "hashrate": now, "hashrate_1h": val(hr.get("1hr")),
+                          "accepted": val(shares.get("accepted")), "rejected": val(shares.get("rejected")),
+                          "latency_ms": val(pool.get("latency")), "pool_hashrate": None,
+                          "gpus": [[i, v] for i, v in sorted(cards)[:64] if v is not None]})
+        return {"kind": "srbminer", "version": str(j.get("miner_version") or "")[:20], "algos": algos,
+                "miner_power": total(dicts(j.get("gpu_devices")), "asic_power"), "uptime": val(j.get("mining_time"))}
+    ozm = [a for a in dicts(j.get("algos")) if "total_hashrate" in a]
+    if ozm:
+        ver = j.get("version")
+        return {"kind": "onezerominer", "version": ver[:20] if isinstance(ver, str) else "",
+                "algos": [{"name": str(a.get("name") or "")[:40], "hashrate": val(a.get("total_hashrate")), "hashrate_1h": None,
+                           "accepted": val(a.get("total_accepted_shares")), "rejected": val(a.get("total_rejected_shares")),
+                           "latency_ms": None, "pool_hashrate": val(a.get("pool_hashrate")), "gpus": []} for a in ozm[:4]],
+                "miner_power": total(dicts(j.get("devices")), "power"), "uptime": None}
+    return None
+
+
 def _looks_like_api_auth(st, body, headers):
     if st != 401:
         return False
@@ -1215,6 +1262,12 @@ def identify(base, key=None, loose=False):
             return {"kind": kind, "models": models, "owner": next(iter(sorted(o for o in owners if o)), "")[:30]}
     elif loose and _looks_like_api_auth(st, body, hdrs):
         return {"kind": "openai", "models": [], "auth": True}
+    # mining programs, told by what they answer and not by the port. Before InvokeAI and ComfyUI: a miner may give
+    # its stats for any path, and those can hold a "version" and "devices" too
+    st, body = http_get(base + "/", timeout=1.5)
+    r = parse_miner(jload(body)) if st == 200 else None
+    if r:
+        return r
     st, body = http_get(base + "/api/v1/app/version")
     j = jload(body) if st == 200 else None
     if isinstance(j, dict) and "version" in j:
@@ -1384,14 +1437,14 @@ class Services:
         """listening_ports(), plus the KNOWN_PORTS that accept a connection: where the SSH user can't see
         other users' sockets (macOS), the list alone misses them."""
         ports = listening_ports()
-        for port in KNOWN_PORTS:
+        for port in KNOWN_PORTS + MINER_PORTS:
             if port not in ports:
                 try:
                     socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
                     ports[port] = ("127.0.0.1", "")
                 except OSError:
                     pass
-        return {p: v for p, v in ports.items() if p not in SKIP_PORTS and p < 49152}
+        return {p: v for p, v in ports.items() if p not in SKIP_PORTS and (p < 49152 or p in MINER_PORTS)}
 
     def _pin(self, port):
         """(url, key, name) of the pin for this port, or None."""
@@ -1613,6 +1666,11 @@ class Services:
                     cams = j["cameras"]
                     upd["cameras"] = len(cams)
                     upd["fps"] = round(sum(float((c or {}).get("camera_fps") or 0) for c in cams.values()), 1)
+            elif kind in MINERS:
+                st, body = http_get(base + "/", timeout=1.5)
+                r = parse_miner(jload(body)) if st == 200 else None
+                # no answer: no hashrate, rather than the last one it had
+                upd = r if r and r["kind"] == kind else {"algos": [], "miner_power": None}
             elif kind == "comfyui":
                 st, body = http_get(base + "/queue")
                 j = jload(body) if st == 200 else None
@@ -1630,7 +1688,15 @@ class Services:
 
 def demo_services(mode):
     if mode.startswith("rig"):
-        return []
+        t, seed = time.time(), int(mode[3:] or 0)
+        cards = [[i, round(62.1e6 + 4e5 * math.sin(t / 9 + i + seed))] for i in range(8)]
+        algo = {"name": "kawpow" if seed % 4 else "qhash", "accepted": 900 + 7 * seed + int(t / 20) % 5000, "rejected": seed % 9,
+                "hashrate": 0.0 if seed == 7 else float(sum(v for _, v in cards)), "hashrate_1h": None, "latency_ms": 38.0,
+                "pool_hashrate": None, "gpus": [] if seed == 7 else cards}
+        if seed % 4 == 0:
+            algo.update(gpus=[], latency_ms=None, pool_hashrate=algo["hashrate"] * 0.98)
+            return [{"kind": "onezerominer", "name": "OneZeroMiner", "port": 3001, "version": "1.8.7", "algos": [algo], "miner_power": 976.0}]
+        return [{"kind": "srbminer", "name": "SRBMiner", "port": 21550, "version": "4.0.0", "algos": [algo], "miner_power": 976.0, "uptime": 86400.0}]
     if mode == "nvidia1":
         t = time.time()
         return [{"kind": "vllm", "name": "vLLM", "port": 8000, "models": ["qwen3.8-27b"], "running": 1, "queued": 0,
@@ -2514,6 +2580,8 @@ class Alerts:
     LOST = 60                       # a GPU missing from the machine's report
     FAN = 60                        # a fan standing still on a hot card
     FAN_HOT = 70                    # below this a still fan is normal (cards stop their fans when idle)
+    MINER = 300                     # a miner that was hashing and stands at zero, or is gone
+    SHARES = 1800                   # rejected shares are judged over this long
     COOLER = 5                      # degrees under the limit before it counts as cooled down
 
     @classmethod
@@ -2537,7 +2605,10 @@ class Alerts:
         off = lambda name: env(name, "1").strip().lower() in ("0", "false", "no", "off")
         self.gpu_lost = not off("GPUWATCH_ALERT_GPU_LOST")                # a card that stopped reporting
         self.fan_stopped = not off("GPUWATCH_ALERT_FAN")                  # a fan at 0 % on a card that is hot
+        self.miner = not off("GPUWATCH_ALERT_MINER")                      # a miner that stopped hashing
+        self.reject = _env_float("GPUWATCH_ALERT_REJECTED_PERCENT", 10)   # 0 = off
         self.state, self.names = {}, {}
+        self.mined, self.shares = set(), {}     # machines seen hashing; (machine, port, algorithm) -> [(time, accepted, rejected)]
         self.queue = deque(maxlen=20)     # messages that could not be sent yet
         self.retry_at, self.sent = 0.0, None
         self.opener = urllib.request.build_opener(NoRedirect)
@@ -2656,8 +2727,48 @@ class Alerts:
                         ", ".join(str(i) for i in still[:8]), self.FAN_HOT), "warning"))
                 elif ch == "off":
                     out.append((False, "%s: GPU fans are turning again" % name, "No hot card has a stopped fan.", "white_check_mark"))
+            out += self._check_miners(target, name, snap, now)
         self.state = {k: v for k, v in self.state.items() if k[0] in seen}      # forget removed machines
+        self.shares = {k: v for k, v in self.shares.items() if k[0] in seen}
+        self.mined &= seen
         self.names = {k: v for k, v in self.names.items() if k in seen}
+        return out
+
+    def _check_miners(self, target, name, snap, now):
+        out, worst = [], None
+        miners = [s for s in _dicts(snap.get("services")) if s.get("kind") in MINERS]
+        algos = [(s.get("port"), a) for s in miners for a in _dicts(s.get("algos"))]
+        hashing = any((fnum(a.get("hashrate")) or 0) > 0 for _, a in algos)
+        if hashing:
+            self.mined.add(target)
+        if self.miner and target in self.mined:
+            ch = self._changed((target, "miner"), not hashing, hashing, now, self.MINER, self.CLEAR)
+            if ch == "on":
+                out.append((True, "%s stopped mining" % name, "The miner %s." % (
+                    "is running but its hashrate is zero" if algos else "no longer answers"), "pick"))
+            elif ch == "off":
+                out.append((False, "%s is mining again" % name, "The miner reports a hashrate.", "white_check_mark"))
+        if self.reject > 0:
+            for port, a in algos:
+                acc, rej = fnum(a.get("accepted")), fnum(a.get("rejected"))
+                if acc is None or rej is None:
+                    continue
+                q = self.shares.setdefault((target, port, str(a.get("name"))), deque())
+                if q and (acc < q[-1][1] or rej < q[-1][2]):
+                    q.clear()                                 # the miner was restarted: its counters are too
+                if not q or now - q[-1][0] >= 60:
+                    q.append((now, acc, rej))
+                while len(q) > 1 and now - q[0][0] > self.SHARES:
+                    q.popleft()
+                da, dr = acc - q[0][1], rej - q[0][2]
+                if da + dr >= 20:                             # a few shares say nothing about a rate
+                    worst = max(worst or (0, ""), (100.0 * dr / (da + dr), str(a.get("name"))))
+            pct = worst[0] if worst else 0
+            ch = self._changed((target, "shares"), pct >= self.reject, pct < self.reject / 2, now, 60, self.CLEAR)
+            if ch == "on":
+                out.append((True, "%s: many rejected shares" % name, "%d%% of the recent %s shares were rejected." % (round(pct), worst[1]), "warning"))
+            elif ch == "off":
+                out.append((False, "%s: shares are accepted again" % name, "Few recent shares were rejected.", "white_check_mark"))
         return out
 
     @staticmethod
@@ -3057,6 +3168,12 @@ def prometheus(snaps):
             add("service_ttft_p95_seconds", "Time to first token, 95th percentile over the last minute", L, sv.get("ttft_p95"))
             add("service_camera_fps", "Frames per second across all cameras (Frigate)", L, sv.get("fps"))
             add("service_cameras", "Cameras (Frigate)", L, sv.get("cameras"))
+            for a in _dicts(sv.get("algos"))[:4]:
+                AL = _lbl(service=sv.get("name"), port=sv.get("port"), algorithm=a.get("name"), **M)
+                add("miner_hashrate", "Hashrate the mining program reports, in hashes per second", AL, a.get("hashrate"))
+                add("miner_pool_hashrate", "Hashrate worked out from accepted shares (OneZeroMiner)", AL, a.get("pool_hashrate"))
+                add("miner_shares_accepted_total", "Shares accepted since the miner started", AL, a.get("accepted"), "counter")
+                add("miner_shares_rejected_total", "Shares rejected since the miner started", AL, a.get("rejected"), "counter")
             if isinstance(sv.get("loaded"), list):
                 add("service_models_loaded", "Models currently loaded (Ollama)", L, len(sv["loaded"]))
             tps_all += fnum(sv.get("tps")) or 0.0
@@ -3070,6 +3187,17 @@ def prometheus(snaps):
         lines.append("# TYPE gpuwatch_%s %s" % (name, typ))
         lines.extend("gpuwatch_%s%s %s" % (name, labels, v) for labels, v in rows)
     return ("\n".join(lines) + "\n").encode()
+
+
+def mining(svcs):
+    """{algorithm: {hashrate, accepted, rejected}} over a machine's miners; {} when it runs none."""
+    out = {}
+    for a in (a for s in svcs for a in _dicts(s.get("algos"))[:4]):
+        d = out.setdefault(str(a.get("name")), {"hashrate": 0.0, "accepted": 0, "rejected": 0})
+        d["hashrate"] += fnum(a.get("hashrate")) or 0.0
+        for k in ("accepted", "rejected"):
+            d[k] += int(fnum(a.get(k)) or 0)
+    return out
 
 
 def summary_one(target, snap, err):
@@ -3108,6 +3236,7 @@ def summary_one(target, snap, err):
         "service": first.get("name"), "model": (models or [None])[0],
         "running": ssum("running"), "queued": ssum("queued"),
         "tps": tps, "tps_per_watt": _efficiency(tps, sum(pows) if pows else None),
+        "mining": mining(svcs),
     }
 
 
@@ -3118,11 +3247,17 @@ def summary_all(snaps):
     tot = sum(x["mem_total_gb"] for x in on)
     power = sum(x["power_w"] or 0 for x in on)
     tps = round(sum(x["tps"] for x in on), 1)
+    coins = {}
+    for x in on:                       # per algorithm: hashrates of different ones can't be added up
+        for algo, d in x["mining"].items():
+            t = coins.setdefault(algo, {"hashrate": 0.0, "accepted": 0, "rejected": 0})
+            for k in t:
+                t[k] += d[k]
     return {"machines": len(each), "online": len(on), "gpus": sum(x["gpus"] for x in on),
             "mem_used_gb": round(used, 1), "mem_total_gb": round(tot, 1), "mem_free_gb": round(tot - used, 1),
             "power_w": power, "energy_kwh": round(sum(x["energy_kwh"] or 0 for x in on), 3),
             "running": sum(x["running"] for x in on), "queued": sum(x["queued"] for x in on),
-            "tps": tps, "tps_per_watt": _efficiency(tps, power)}
+            "tps": tps, "tps_per_watt": _efficiency(tps, power), "mining": coins}
 
 
 # ----------------------------------------------------------------------------- HTTP

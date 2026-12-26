@@ -46,6 +46,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
   | InvokeAI / ComfyUI | generating or idle, queue |
   | Plex, Jellyfin | their own GPU transcodes |
   | Frigate | cameras, fps, GPU decodes |
+  | SRBMiner-MULTI (started with `--api-enable`), OneZeroMiner | algorithm, hashrate, accepted/rejected shares, hashrate per watt |
 
   Servers that need an API key can be pinned with their key, and unclaimed GPU `ffmpeg` streams get their own chip.
 - **Fleet totals:** machines online, GPUs, total GPU memory, power, requests and tok/s.
@@ -88,8 +89,10 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 
    **Dedicated account:** tick that as well (it needs sudo on the machine) and the command also creates the account the hub signs in as (`GPUWATCH_SSH_USER`): no admin rights, no usable password, hidden from the Mac login window, locked. It is [scripts/gpuwatch-account.sh](scripts/gpuwatch-account.sh), handed out by the hub with its key and checksum filled in. Run with `cleanup` afterwards, it takes the hub's key away from any other account on the machine; `status` shows what is in place.
 
-   The hub's key can then only start that collector and can't send code to the machine. The price: when a gpuwatch update changes the collector, the dashboard marks the machine (`collector v… update it`) until you run the command on it again. It keeps working in between, and updates that only touch the hub don't ask for it. See [SECURITY.md](SECURITY.md).
+   The hub's key can then only start that collector and can't send code to the machine. The price: when a gpuwatch update changes the collector, the dashboard marks the machine (`Collector needs updating`) until its copy is replaced. It keeps working in between, and updates that only touch the hub don't ask for it. See [SECURITY.md](SECURITY.md).
 3. Add the machine in **Manage machines**: `192.168.1.50` or `user@192.168.1.50[:port]`. Several at once works too, separated by commas.
+
+**Updating every collector at once:** after such an update, **Manage machines** shows **Update all collectors**. Type your own login on the machines and paste the command it makes on a computer that can SSH to them. It visits each machine that is behind, downloads the collector from the hub, checks it and replaces the old one, and ends with a list of any it could not update. It needs sudo on the machines (a machine may ask for your password) and changes nothing else on them. The hub can't do this by itself: that is what Locked means.
 
 **Requirements on each machine:** an SSH server and `python3` (3.8+, standard library only).
 - **Linux + NVIDIA:** `nvidia-smi` must work for that user.
@@ -136,6 +139,8 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_ALERT_GPU_TEMP` | `85` | GPU temperature in °C that triggers an alert after a minute; `0` = off |
 | `GPUWATCH_ALERT_GPU_LOST` | on | alert when a machine reports fewer GPUs than it has before, for a minute; `0` = off |
 | `GPUWATCH_ALERT_FAN` | on | alert when a GPU at 70°C or more has its fan at 0% for a minute; `0` = off |
+| `GPUWATCH_ALERT_MINER` | on | alert when a machine that was mining has had no hashrate for 5 minutes; `0` = off |
+| `GPUWATCH_ALERT_REJECTED_PERCENT` | `10` | alert when this share of the last half hour's mining shares was rejected; `0` = off |
 
 Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in its environment; not the hub container):
 
@@ -170,6 +175,8 @@ Sign-in tries are limited (5 per address, then one every 3 seconds), see [SECURI
 | Almost out of memory | memory pressure `critical` for 10 seconds | `normal` for a minute |
 | Short of memory | memory pressure `warning` for 2 minutes | `normal` for a minute |
 | GPU too hot | 85°C or more for a minute | 80°C or less for a minute |
+| Stopped mining | a machine that was mining has no hashrate, or its miner is gone, for 5 minutes | hashrate for a minute |
+| Many rejected shares | 10% or more of the last half hour's shares (at least 20) | under 5% for a minute |
 
 Messages contain the machine's name and the reading, nothing else. gpuwatch can't report its own failure: let something on another machine (Uptime Kuma, for example) watch `http://<host>:9180/healthz`.
 
@@ -193,7 +200,18 @@ Above the default 64 machines, set `GPUWATCH_MAX_MACHINES` and raise the two lim
 
 For 200 rigs of 8 cards that is `pids_limit: 950` and `mem_limit: 1g`. Each machine still needs the hub's key, as in [Adding machines](#adding-machines); the dashboard's setup command is the same for all of them, so it suits a loop or your usual provisioning tool.
 
-What it does not do: hashrate, shares, pool status or anything else from the mining program, and fan or clock control. It shows what `nvidia-smi` reports.
+### Mining programs
+
+gpuwatch reads the stats page of **SRBMiner-MULTI** and **OneZeroMiner** on the machine itself, over the same SSH connection as everything else:
+
+- **SRBMiner-MULTI:** start it with `--api-enable` (port 21550 unless you change it).
+- **OneZeroMiner:** nothing to do, its API is on by default (port 3001, or 63002 in its HiveOS package).
+
+Another port works too, as long as it is below 49152. The miner's port does not have to be reachable from the network. You get the hashrate per algorithm, accepted and rejected shares and hashrate per watt on the card and in the detail window, a `HASHRATE` column in the table, totals per algorithm, alerts, and `gpuwatch_miner_*` in Prometheus. gpuwatch only reads: it never pauses or restarts a miner, and wallet addresses are not collected.
+
+**Not yet tested on a live rig.** Neither program documents its JSON, so this follows the field names other open-source tools read. If something is missing or wrong, open an issue with the output of `curl -s http://127.0.0.1:21550` (or `:3001`), wallet address removed.
+
+Other mining programs, fan control and clock control are not supported.
 
 ## Home Assistant (MQTT)
 
@@ -240,6 +258,7 @@ Metrics (all prefixed `gpuwatch_`):
 | GPU | `gpu_utilization_percent`, `gpu_memory_used_bytes`/`_total_bytes`, `gpu_power_watts`, `gpu_power_limit_watts`, `gpu_temperature_celsius`, `gpu_fan_speed_percent`, `gpu_clock_graphics_mhz`, `gpu_clock_memory_mhz`, `gpu_encoder_utilization_percent`, `gpu_decoder_utilization_percent`, `gpu_pcie_rx_megabytes_per_second`/`_tx_` |
 | Process | `process_gpu_memory_bytes` (labels: `pid`, `user`, `command`, `gpu`) |
 | Service | `service_requests_running`/`_queued`, `service_tokens_per_second`, `service_prefill_tokens_per_second`, `service_kv_cache_usage_ratio`, `service_ttft_p50_seconds`/`_p95_seconds`, `service_models_loaded`, `service_cameras`, `service_camera_fps` |
+| Mining | `miner_hashrate` (H/s), `miner_pool_hashrate`, `miner_shares_accepted_total`, `miner_shares_rejected_total` (label: `algorithm`) |
 | Hub | `build_info` |
 
 Energy and efficiency count GPU power only (what `nvidia-smi` or `powermetrics` reports), not the whole machine at the wall.
