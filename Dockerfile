@@ -1,6 +1,6 @@
 # gpuwatch hub: agentless, nvtop-style GPU dashboard (collects over SSH)
 # pinned to the exact image (all architectures); Dependabot moves the pin when the tag gets a new build
-FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 
 # the base image can lag behind Alpine's security fixes
 RUN apk upgrade --no-cache \
