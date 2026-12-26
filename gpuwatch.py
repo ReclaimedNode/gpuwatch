@@ -7,6 +7,8 @@ This one file is both halves:
   hub        (--hub)     the web server. Keeps one SSH session per machine, pipes this file into the
                          remote python3 and reads one JSON snapshot per line back.
   collector  (--stream)  what runs on each machine, in memory, for as long as the SSH session lasts.
+                         With --installed it is a copy kept on the machine: what the hub pipes in is then
+                         only read for the pinned services and never run.
       NVIDIA (Linux):        nvidia-smi (plus /proc/meminfo where the GPU shares the system's memory: DGX Spark)
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), powermetrics (clock/power, root only)
@@ -19,6 +21,7 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
                          POST    {"hosts": [...], "pins": {...}} to save them
   /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
   /ntfy-test             POST    send a test alert
+  /collector.py                  this file, for installing the collector on a machine (session or API token)
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -28,9 +31,11 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
 Standard library only. Python 3.8+.
 """
 import argparse
+import ast
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -52,7 +57,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.5.1"
+VERSION = "2.6.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -1982,6 +1987,8 @@ class Hub:
         # ssh and ssh-keygen are started without the hub's settings: the login password, API token, MQTT
         # password and ntfy token are in GPUWATCH_* variables and are none of their business
         self.child_env = {k: v for k, v in os.environ.items() if not k.startswith("GPUWATCH_")}
+        self.trusted_proxies = parse_nets(os.environ.get("GPUWATCH_TRUSTED_PROXY", ""))
+        self.proxy_hint = set()     # proxies already mentioned in the log
         self.key = os.path.join(sshdir, "id_ed25519")
         self.known_hosts = os.path.join(sshdir, "known_hosts")
         if not os.path.exists(self.key):
@@ -1991,6 +1998,7 @@ class Hub:
             self.pubkey = f.read().strip()
         with open(os.path.abspath(__file__)) as f:
             self.script = f.read()
+        self.script_sha256 = hashlib.sha256(self.script.encode("utf-8")).hexdigest()
         self.hostname = args.name or "gpuwatch-hub"
         self.hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
@@ -2119,7 +2127,7 @@ class Hub:
                 for t, v in self.pins.items()}
         return {"mode": "hub", "hosts": self.hosts, "self": self.hostname, "version": VERSION,
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
-                "api_token": self.auth.api_token, "hub_ip": self.hub_ip,
+                "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
 
@@ -2520,6 +2528,39 @@ class Alerts:
 PBKDF2_ITERS = 600000       # OWASP guidance for PBKDF2-HMAC-SHA256
 EXAMPLE_PASSWORDS = ("choose-a-long-passphrase",)       # what .env.example ships with: public, so never a password
 SHORT_PASSWORD = 12
+
+
+def parse_nets(text):
+    """'192.168.1.5, 172.16.0.0/12' -> [ip_network, ...]; what can't be read is reported and left out."""
+    nets = []
+    for part in re.split(r"[\s,]+", text or ""):
+        if part:
+            try:
+                nets.append(ipaddress.ip_network(part, strict=False))
+            except ValueError:
+                sys.stderr.write("gpuwatch: GPUWATCH_TRUSTED_PROXY: %r is not an address or network\n" % part[:60])
+    return nets
+
+
+def client_ip(peer, forwarded, trusted):
+    """The address a sign-in try is counted against. The connection's own address, unless that is a reverse
+    proxy named in GPUWATCH_TRUSTED_PROXY: then the last address in its X-Forwarded-For that is not a trusted
+    proxy itself. The header is believed from nobody else, because anyone can send it."""
+    def is_proxy(addr):
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return None
+        return any(ip in n for n in trusted)
+    if not trusted or not is_proxy(peer):
+        return peer
+    for part in reversed([x.strip() for x in (forwarded or "").split(",") if x.strip()][-8:]):
+        known = is_proxy(part)
+        if known is None:
+            break                        # not an address: stop believing the header
+        if not known:
+            return str(ipaddress.ip_address(part))
+    return peer
 
 
 class Throttle:
@@ -2971,7 +3012,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, login_page("Wrong password" if "e=1" in self.path else ""), "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
-        if path == "/metrics" or path.startswith("/api/summary"):
+        if path in ("/metrics", "/collector.py") or path.startswith("/api/summary"):
             if not (a.auth.token_ok(self.headers.get("Authorization", "")) or self._authed()):
                 self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
                 return
@@ -2997,6 +3038,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(*a.proxy(target, sub))
         elif path == "/metrics":
             self._send(200, prometheus(a.snapshots()), "text/plain; version=0.0.4")
+        elif path == "/collector.py":
+            self._send(200, a.script.encode("utf-8"), "text/x-python; charset=utf-8")
         elif path == "/api/summary":
             self._send(200, summary_all(a.snapshots()))
         elif path.startswith("/api/summary/"):
@@ -3017,7 +3060,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self._same_origin():
                 self._send(403, {"error": "bad origin"})
                 return
-            wait = a.auth.throttled(self.client_address[0])
+            peer, fwd = self.client_address[0], self.headers.get("X-Forwarded-For")
+            who = client_ip(peer, fwd, a.trusted_proxies)
+            if fwd and who == peer and peer not in a.proxy_hint and len(a.proxy_hint) < 4:
+                a.proxy_hint.add(peer)
+                sys.stderr.write("gpuwatch: sign-ins arrive through a proxy at %s, so all visitors share one sign-in limit. "
+                                 "If that is your reverse proxy, set GPUWATCH_TRUSTED_PROXY=%s to count each visitor.\n" % (peer, peer))
+            wait = a.auth.throttled(who)
             if wait:
                 self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait),
                            "text/html; charset=utf-8", {"Retry-After": str(wait)})
@@ -3117,15 +3166,33 @@ class Server(ThreadingHTTPServer):
             self._done(client_address[0])
 
 
+def pins_from(text):
+    """The pinned services in what the hub sent, read as data. Nothing in `text` is ever run."""
+    m = re.search(r"^PINS_JSON = (.+)$", text or "", re.M)
+    try:
+        pins = json.loads(ast.literal_eval(m.group(1).strip()))       # literal_eval only reads a quoted string
+    except Exception:
+        return []
+    return [p for p in pins if isinstance(p, dict)][:8] if isinstance(pins, list) else []
+
+
 def stream(args):
     """Remote side of hub mode: print one JSON snapshot per line until the pipe closes."""
     demo = args.demo or os.environ.get("GPUWATCH_DEMO")
-    source = Demo(demo) if demo else detect(args.interval)
     name = args.name or os.environ.get("GPUWATCH_NAME") or socket.gethostname().split(".")[0]
-    try:
-        pins = json.loads(PINS_JSON)
-    except ValueError:
-        pins = []
+    if args.installed:
+        # This copy lives on the machine. The hub still pipes its own copy in, as it does for machines without
+        # one; here that is read to the end for the pinned services only, so the hub's key can't bring code along.
+        try:
+            pins = pins_from(sys.stdin.read(8000000))
+        except Exception:
+            pins = []
+    else:
+        try:
+            pins = json.loads(PINS_JSON)
+        except ValueError:
+            pins = []
+    source = Demo(demo) if demo else detect(args.interval)
     services = None if demo else Services(pins)
     while True:
         t0 = time.time()
@@ -3133,7 +3200,7 @@ def stream(args):
             snap = source.collect()
         except Exception as e:
             snap = {"kind": "error", "error": str(e), "gpus": [], "procs": [], "host": {}}
-        snap.update(hostname=name, version=VERSION, interval=args.interval)
+        snap.update(hostname=name, version=VERSION, interval=args.interval, installed=bool(args.installed))
         if services:
             snap["services"] = services.snapshot()
             snap["discovery"] = services.diag()
@@ -3160,6 +3227,7 @@ def main():
     ap.add_argument("--state-dir", default="", help="where the hub keeps its SSH key, machine list and history")
     ap.add_argument("--ssh-user", default="", help="default SSH user (or GPUWATCH_SSH_USER)")
     ap.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--demo", choices=["nvidia4", "nvidia1", "apple", "applemax", "invoke", "nas", "spark"],
                     help=argparse.SUPPRESS)
     args = ap.parse_args()

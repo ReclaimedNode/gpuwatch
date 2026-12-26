@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -584,6 +585,18 @@ class AuthStore(unittest.TestCase):
         for i in range(20):                                      # many addresses share the limit for everyone
             a.throttled("10.1.0.%d" % i)
         self.assertTrue(a.throttled("10.2.0.1"))
+
+    def test_the_visitor_behind_a_trusted_proxy(self):
+        nets = gw.parse_nets("192.168.1.5, 172.16.0.0/12 nonsense")
+        self.assertEqual(len(nets), 2)
+        ip = gw.client_ip
+        self.assertEqual(ip("192.168.1.5", "10.0.0.7", nets), "10.0.0.7")
+        self.assertEqual(ip("172.20.0.1", "6.6.6.6, 10.0.0.7, 192.168.1.5", nets), "10.0.0.7")     # the last one that is no proxy
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", nets), "10.0.0.9")            # not a proxy: its header is not believed
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", []), "10.0.0.9")
+        self.assertEqual(ip("192.168.1.5", None, nets), "192.168.1.5")
+        self.assertEqual(ip("192.168.1.5", "10.0.0.7, garbage", nets), "192.168.1.5")
+        self.assertEqual(ip("192.168.1.5", "192.168.1.5", nets), "192.168.1.5")
 
     def test_api_token(self):
         a = gw.Auth(self.dir)
@@ -1196,6 +1209,25 @@ class HubHttp(unittest.TestCase):
         st, _, _ = self.req("POST", "/login", "password=x", {"Content-Type": "application/x-www-form-urlencoded", "Content-Length": "abc"})
         self.assertIn(st, (303, 400))                             # a nonsense length is not a crash
 
+    def test_sign_in_tries_are_counted_per_visitor_behind_a_trusted_proxy(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        try_ = lambda fwd: self.req("POST", "/login", "password=wrong", dict(form, **{"X-Forwarded-For": fwd}))[0]
+        with mock.patch.object(self.hub.auth, "per_client", gw.Throttle(1, 60.0)), \
+                mock.patch.object(self.hub.auth, "everyone", gw.Throttle(50, 1.0)):
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("127.0.0.1")):
+                self.assertEqual([try_("10.0.0.1"), try_("10.0.0.1"), try_("10.0.0.2")], [303, 429, 303])
+            self.assertEqual(try_("10.0.0.3"), 303)               # no trusted proxy: counted as 127.0.0.1 ...
+            self.assertEqual(try_("10.0.0.4"), 429)               # ... whatever the header claims
+
+    def test_the_collector_can_be_downloaded_for_a_locked_install(self):
+        self.assertEqual(self.req("GET", "/collector.py")[0], 401)
+        st, _, body = self.req("GET", "/collector.py", headers={"Authorization": "Bearer apitoken"})
+        self.assertEqual(st, 200)
+        with open(gw.__file__, "rb") as f:
+            self.assertEqual(body, f.read())
+        import hashlib
+        self.assertEqual(self.get("/config")[1]["collector_sha256"], hashlib.sha256(body).hexdigest())
+
     def test_child_processes_do_not_get_the_secrets(self):
         self.assertIn("GPUWATCH_PASSWORD", os.environ)
         self.assertFalse([k for k in self.hub.child_env if k.startswith("GPUWATCH_")])
@@ -1269,6 +1301,41 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(os.stat(self.hub.history_path).st_mode & 0o777, 0o600)
         # what a restarted hub loads is what was saved
         self.assertEqual(gw.LongHist(saved["10.0.0.30"]["long"]).dump(), saved["10.0.0.30"]["long"])
+
+
+class InstalledCollector(unittest.TestCase):
+    """Locked machines: the collector is a file on the machine, and what the hub pipes in is data."""
+
+    def test_pins_are_read_from_what_the_hub_sends(self):
+        pins = [{"name": "oMLX", "url": "http://localhost:8000", "key": "sk-x"}]
+        with open(gw.__file__) as f:
+            sent = f.read().replace('PINS_JSON = "[]"', "PINS_JSON = %r" % json.dumps(pins), 1)      # as Remote._run does
+        self.assertEqual(gw.pins_from(sent), pins)
+        with open(gw.__file__) as f:
+            self.assertEqual(gw.pins_from(f.read()), [])
+        for bad in ("", "PINS_JSON = __import__('os').system('id')", "PINS_JSON = '{\"a\": 1}'", "PINS_JSON = '[1, \"x\"]'", "PINS_JSON = 5"):
+            self.assertEqual(gw.pins_from(bad), [], bad)
+
+    def test_code_sent_by_the_hub_is_not_run(self):
+        d = tempfile.mkdtemp()
+        marker = os.path.join(d, "ran")
+        evil = "open(%r, 'w').close()\nPINS_JSON = '[]'\n" % marker
+        try:
+            for args, runs in ((["-"], True), ([gw.__file__, "--stream", "--installed", "--demo", "nvidia1", "--interval", "0.1"], False)):
+                p = subprocess.Popen([sys.executable] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True)
+                p.stdin.write(evil)
+                p.stdin.close()
+                line = p.stdout.readline()
+                p.kill()
+                p.wait()
+                p.stdout.close()
+                self.assertEqual(os.path.exists(marker), runs, args)       # "python3 -" runs what it is sent; the installed copy doesn't
+                if not runs:
+                    self.assertTrue(json.loads(line)["installed"])
+                if os.path.exists(marker):
+                    os.remove(marker)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class ServerLimits(unittest.TestCase):

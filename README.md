@@ -77,7 +77,15 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
    from="<hub IP>",restrict,command="python3 - --stream --interval 1" ssh-ed25519 AAAA… gpuwatch-hub
    ```
 
-   It only works from the hub, can't forward ports or open a terminal, and can only start the collector.
+   It only works from the hub and can't forward ports or open a terminal. It starts `python3` with the collector the hub sends, so nothing is installed on the machine.
+
+   **Locked (recommended):** tick **Locked** before copying the command. It then also downloads the collector from the hub into `~/.gpuwatch/` (checked against the hub's SHA-256; needs `curl`) and the key starts that copy:
+
+   ```
+   from="<hub IP>",restrict,command="python3 $HOME/.gpuwatch/gpuwatch.py --stream --installed --interval 1" ssh-ed25519 AAAA… gpuwatch-hub
+   ```
+
+   The hub's key can then only start that collector and can't send code to the machine. The price: after a gpuwatch update the dashboard marks the machine (`collector v… / hub is v…`) until you run the command on it again. It keeps working in between. See [SECURITY.md](SECURITY.md).
 3. Add the machine in **Manage machines**: `192.168.1.50` or `user@192.168.1.50[:port]`. Several at once works too, separated by commas.
 
 **Requirements on each machine:** an SSH server and `python3` (3.8+, standard library only).
@@ -91,7 +99,7 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
   ```
 
   Don't grant `/usr/bin/powermetrics` without arguments; it can write files as root.
-- **TrueNAS SCALE host:** create a user with *SSH Access* only (no SMB, no TrueNAS access, password disabled), paste the restricted key, and give it a home directory on a pool. On TrueNAS itself the hub connects from the Docker network, so use `from="<hub IP>,172.16.0.0/12"` there.
+- **TrueNAS SCALE host:** create a user with *SSH Access* only (no SMB, no TrueNAS access, password disabled), paste the restricted key, and give it a home directory on a pool. On TrueNAS itself the hub connects from the Docker network: tick **this machine is the one the hub runs on**, which adds `172.16.0.0/12` to `from=`.
 
 ## Configuration
 
@@ -101,6 +109,7 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_HUB_IP` | none | this host's LAN IP, shown in the `from=` lock of the key command |
 | `GPUWATCH_SSH_USER` | `gpuwatch` | user for machines added without `user@` |
 | `GPUWATCH_API_TOKEN` | generated | read-only token for `/metrics` and `/api/summary` |
+| `GPUWATCH_TRUSTED_PROXY` | none | your reverse proxy's address or network as the hub sees it (comma-separated for several). Sign-in tries are then counted per visitor instead of all against the proxy. The log names the address at the first sign-in through a proxy |
 | `GPUWATCH_DEMO_FLEET` | off | `1` = simulated machines |
 | `GPUWATCH_PORT` | `9180` | listen port inside the container |
 | `GPUWATCH_MQTT_HOST` | off | MQTT broker to publish to (see [Home Assistant](#home-assistant-mqtt)) |
