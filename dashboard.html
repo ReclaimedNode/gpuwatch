@@ -251,6 +251,7 @@
   <pre id="apiTok"></pre>
   <div class="row"><button id="copyTok">Copy token</button></div>
   <div id="mqttBox" hidden><span class="c">Home Assistant (MQTT)</span> <span id="mqttSt" class="d"></span></div>
+  <div id="ntfyBox" class="row" style="margin-top:8px"><span class="c">Alerts (ntfy)</span> <span id="ntfySt" class="d"></span> <button id="ntfyTest" hidden>Send a test</button></div>
   </div>
   <div class="pins" id="pinsBox" hidden>
     <div><span class="c">Pinned services</span> <span class="d">— optional. Services are found automatically; pin one that's missed or needs an API key. URL is as seen from that machine.</span></div>
@@ -394,6 +395,22 @@
       ? `<span class="g">●</span> publishing to ${esc(m.broker)} under <b>${esc(m.prefix)}/</b>` + (m.discovery ? ' · discovery on' : ' · discovery off')
       : `<span class="r">●</span> ${esc(m.broker)}: ${esc(m.error || 'not connected')}`;
   }
+  function showNtfy(n){
+    document.getElementById('ntfyTest').hidden = !(n && n.server);
+    document.getElementById('ntfySt').innerHTML = !n ? 'off: set GPUWATCH_NTFY_URL to get alerts on your phone (see the README)'
+      : n.error ? `<span class="r">●</span> ${esc(n.error)}${n.waiting ? ` (${Math.round(n.waiting)} waiting to be sent)` : ''}`
+      : `<span class="g">●</span> on, through ${esc(n.server)}${n.sent ? ' · last sent ' + esc(new Date(n.sent * 1000).toLocaleString()) : ''}`;
+  }
+  async function testNtfy(btn){
+    btn.disabled = true;
+    let msg = 'could not reach gpuwatch';
+    try {
+      const j = await (await api('/ntfy-test', {method: 'POST'})).json();
+      msg = j.ok ? 'sent, check your phone' : (j.error || 'failed');
+    } catch(e) {}
+    document.getElementById('ntfySt').textContent = msg;
+    btn.disabled = false;
+  }
   function showVersion(v){ if (v) document.getElementById('ver').textContent = 'v' + String(v).slice(0, 20); }
   async function loadHosts(){
     try {
@@ -406,7 +423,7 @@
           showVersion(j.version);
           S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
           S.hosts = j.hosts.map(normHost).filter(Boolean);
-          showMqtt(j.mqtt);
+          showMqtt(j.mqtt); showNtfy(j.ntfy);
         }
       }
     } catch(e) {}
@@ -1355,6 +1372,7 @@
     };
     document.getElementById('copyCmd').onclick = () => copy(document.getElementById('authCmd').textContent);
     document.getElementById('copyTok').onclick = () => copy(S.apiToken || '');
+    document.getElementById('ntfyTest').onclick = ev => testNtfy(ev.target);
     document.getElementById('logoutBtn').onclick = async () => {
       try { await api('/logout', {method: 'POST'}); } catch(e) {}
       location.href = '/login';
@@ -1365,7 +1383,7 @@
       try {
         const j = await (await api('/config', {cache:'no-store'})).json();
         if (Array.isArray(j.hosts) && j.hosts.join() !== S.hosts.join()) { S.hosts = j.hosts; build(); }
-        showMqtt(j.mqtt); showVersion(j.version);
+        showMqtt(j.mqtt); showNtfy(j.ntfy); showVersion(j.version);
       } catch(e) {}
     }, 15000);
   })();

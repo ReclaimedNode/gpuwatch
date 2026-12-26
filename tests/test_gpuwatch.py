@@ -899,6 +899,131 @@ class MqttPublisher(unittest.TestCase):
             self.assertIsNone(gw.Mqtt.from_env(object()))
 
 
+class FakeNtfy:
+    """Records what is published; answers with `status`."""
+
+    def __init__(self):
+        self.got, self.status, outer = [], 200, self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.got.append((self.path, self.headers.get("Authorization"), body))
+                self.send_response(outer.status)
+                if outer.status == 302:
+                    self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d/lab-alerts" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class NtfyAlerts(unittest.TestCase):
+    def alerts(self, url="https://ntfy.sh/lab-alerts", **env):
+        keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": ""}
+        with mock.patch.dict(os.environ, dict(keep, **env)), mock.patch("sys.stderr"):
+            return gw.Alerts(None, url, start=False)
+
+    @staticmethod
+    def snap(pressure="normal", temp=50, swap=0):
+        return {"hostname": "rig", "host": {"mem_pressure": pressure, "swap_used": swap}, "gpus": [{"index": 0, "temp": 40}, {"index": 1, "temp": temp}]}
+
+    def play(self, a, steps, t=1000):
+        """steps: [(seconds, snapshot or None)]; one pass every 5 s. Returns [(second, title)]."""
+        out, t0 = [], t
+        for secs, snap in steps:
+            for _ in range(secs // 5):
+                out += [(t - t0, e[1]) for e in a.check([("10.0.0.1", snap, None if snap else "no response")], t)]
+                t += 5
+        return out
+
+    def test_offline(self):
+        a = self.alerts()
+        self.assertEqual(self.play(a, [(60, self.snap()), (100, None), (60, self.snap())]), [])          # a reboot is not an alert
+        self.assertEqual(self.play(self.alerts(), [(60, self.snap()), (600, None), (300, self.snap())]),
+                         [(180, "rig is offline"), (690, "rig is back online")])
+        self.assertEqual(self.play(self.alerts(), [(200, None)]), [(120, "10.0.0.1 is offline")])        # never seen: its address
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_OFFLINE_SECONDS="600"), [(500, None)]), [])
+
+    def test_memory(self):
+        ok, warn, crit = self.snap(), self.snap("warning"), self.snap("critical", swap=3 * gw.GiB)
+        self.assertEqual(self.play(self.alerts(), [(60, ok), (100, warn), (60, ok), (5, crit), (60, ok)]), [])
+        self.assertEqual(self.play(self.alerts(), [(60, ok), (300, warn), (120, ok)]),
+                         [(180, "rig is short of memory"), (420, "rig has enough memory again")])
+        # straight to critical: one alert, not two, and one all-clear
+        self.assertEqual(self.play(self.alerts(), [(60, ok), (300, crit), (300, warn), (120, ok)]),
+                         [(70, "rig is almost out of memory"), (720, "rig has enough memory again")])
+        self.assertEqual([t for _, t in self.play(self.alerts(), [(300, warn), (60, crit), (120, ok)])],
+                         ["rig is short of memory", "rig is almost out of memory", "rig has enough memory again"])
+        # a machine that goes down short of memory still gets its all-clear afterwards
+        self.assertEqual([t for _, t in self.play(self.alerts(), [(300, crit), (300, None), (300, ok)])],
+                         ["rig is almost out of memory", "rig is offline", "rig is back online", "rig has enough memory again"])
+
+    def test_temperature(self):
+        steps = [(60, self.snap()), (90, self.snap(temp=88)), (120, self.snap(temp=83)), (90, self.snap(temp=70))]
+        self.assertEqual(self.play(self.alerts(), steps), [(120, "rig: GPU at 88°C"), (330, "rig: GPU cooled down")])
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="0"), steps), [])
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="90"), steps), [])
+
+    def test_junk_and_removed_machines(self):
+        a = self.alerts()
+        for t in range(0, 300, 5):
+            self.assertEqual(a.check([("m", {"host": "x", "gpus": [1, {"temp": "hot"}, {"temp": None}]}, None),
+                                      ("n", {"host": {"mem_pressure": ["critical"]}, "gpus": None}, None)], t), [])
+        a.check([], 400)
+        self.assertEqual((a.state, a.names), ({}, {}))
+
+    def test_what_happens_together_is_one_message(self):
+        a = self.alerts()
+        two = lambda t: a.check([("a", None, "timed out"), ("b", None, "timed out")], t)
+        two(0)
+        title, text, prio, tags = a.message(two(130))
+        self.assertEqual((title, prio, tags), ("2 machine alerts", 4, ("red_circle",)))
+        self.assertEqual(text, "a is offline: timed out\nb is offline: timed out")
+        self.assertEqual(a.message([(False, "x is back online", "ok", "t")]), ("x is back online", "ok", 3, ("t",)))
+
+    def test_sending(self):
+        srv = FakeNtfy()
+        try:
+            a = self.alerts(srv.url, GPUWATCH_NTFY_TOKEN="tk_1", GPUWATCH_NTFY_CLICK="https://gpuwatch.lan/")
+            self.assertIsNone(a.send("Türe: 88°C", "text", 4, ("fire",)))
+            self.assertEqual(srv.got, [("/", "Bearer tk_1", {"topic": "lab-alerts", "title": "Türe: 88°C", "message": "text",
+                                                             "priority": 4, "tags": ["fire"], "click": "https://gpuwatch.lan/"})])
+            self.assertNotIn("lab-alerts", json.dumps(a.status()))
+            srv.status = 302                                                # never follow: the token stays with this server
+            self.assertIn("302", a.send("t", "m"))
+            self.assertEqual(len(srv.got), 2)
+            srv.status = 500
+            a.queue.append(("later", "m", 3, ()))
+            with mock.patch("sys.stderr"):
+                a._flush(100.0)
+                srv.status = 200
+                a._flush(130.0)
+            self.assertEqual((len(a.queue), len(srv.got)), (1, 3))          # kept, and not retried right away
+            a._flush(161.0)
+            self.assertEqual((len(a.queue), srv.got[-1][2]["title"], a.status()["error"]), (0, "later", None))
+        finally:
+            srv.close()
+        self.assertTrue(a.send("t", "m"))                                   # server gone: an error, not an exception
+
+    def test_settings(self):
+        with mock.patch.dict(os.environ, {"GPUWATCH_NTFY_URL": ""}):
+            self.assertIsNone(gw.Alerts.from_env(None))
+        self.assertEqual(self.alerts("https://lab.lan/ntfy/topic/").server, "https://lab.lan/ntfy")
+        for bad in ("ntfy.sh/topic", "https://ntfy.sh", "https://ntfy.sh/", "file:///etc/passwd", "https://u:p@ntfy.sh/t", "https://ntfy.sh/a b"):
+            a = self.alerts(bad)
+            self.assertIsNone(a.server, bad)
+            self.assertIn("GPUWATCH_NTFY_URL", a.send("t", "m"))
+
+
 @unittest.skipUnless(shutil.which("ssh-keygen"), "the hub needs ssh-keygen")
 class HubHttp(unittest.TestCase):
     """The real hub over HTTP, with the simulated fleet."""
@@ -907,7 +1032,7 @@ class HubHttp(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
         cls.env = mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": "ci passphrase", "GPUWATCH_DEMO_FLEET": "1",
-                                               "GPUWATCH_API_TOKEN": "apitoken", "GPUWATCH_MQTT_HOST": "", "GPUWATCH_HOSTS": ""})
+                                               "GPUWATCH_API_TOKEN": "apitoken", "GPUWATCH_MQTT_HOST": "", "GPUWATCH_HOSTS": "", "GPUWATCH_NTFY_URL": ""})
         cls.env.start()
         args = argparse.Namespace(interval=0.2, state_dir=cls.dir, ssh_user="", name="", hosts="")
         cls.hub = gw.Handler.hub = gw.Hub(args)
@@ -957,6 +1082,21 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(self.req("GET", "/")[0], 303)
         self.assertEqual(self.req("GET", "/healthz")[0], 200)
         self.assertIsNone(self.login("wrong"))
+
+    def test_test_alert(self):
+        self.assertEqual(self.post("/ntfy-test", {}), (200, {"ok": False, "error": "GPUWATCH_NTFY_URL is not set"}))
+        self.assertEqual(self.post("/ntfy-test", {}, **{"X-Gpuwatch": None})[0], 403)
+        self.assertEqual(self.post("/ntfy-test", {}, Cookie="gw_session=x")[0], 403)
+        srv = FakeNtfy()
+        try:
+            with mock.patch.dict(os.environ, {"GPUWATCH_NTFY_URL": srv.url, "GPUWATCH_NTFY_TOKEN": ""}):
+                self.hub.alerts = gw.Alerts(self.hub, srv.url, start=False)
+            self.assertEqual(self.post("/ntfy-test", {}), (200, {"ok": True, "error": None}))
+            self.assertEqual(srv.got[0][2]["title"], "gpuwatch test")
+            self.assertEqual(self.get("/config")[1]["ntfy"]["error"], None)
+        finally:
+            self.hub.alerts = None
+            srv.close()
 
     def test_the_agent_endpoints_are_gone(self):
         for path in ("/stats", "/history"):
