@@ -22,6 +22,8 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
   /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
   /ntfy-test             POST    send a test alert
   /collector.py                  this file, for installing the collector on a machine (session or install code)
+  /setup.sh                      scripts/gpuwatch-account.sh with this hub's key and checksum filled in (same)
+  /logout-all            POST    sign every browser out
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -57,7 +59,10 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.6.0"
+VERSION = "2.7.0"
+# Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
+# its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
+COLLECTOR_REV = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -2023,6 +2028,8 @@ class Hub:
         self.https_only = env_on("GPUWATCH_HTTPS_ONLY")     # sessions and sign-in only over HTTPS (a proxy in front)
         self.hide_args = env_on("GPUWATCH_HIDE_ARGS")       # show programs without their arguments
         self.install_codes, self.install_lock = [], threading.Lock()      # [(code, good until)]
+        self.security_alerts = os.environ.get("GPUWATCH_ALERT_SECURITY", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.last_flood_alert = 0.0
         self.proxy_hint = set()     # proxies already mentioned in the log
         self.key = os.path.join(sshdir, "id_ed25519")
         self.known_hosts = os.path.join(sshdir, "known_hosts")
@@ -2034,6 +2041,18 @@ class Hub:
         with open(os.path.abspath(__file__)) as f:
             self.script = f.read()
         self.script_sha256 = hashlib.sha256(self.script.encode("utf-8")).hexdigest()
+        # the dedicated-account script, handed out with this hub's key, address and checksum filled in
+        self.setup_script = None
+        try:
+            with open(os.path.join(HERE, "scripts", "gpuwatch-account.sh")) as f:
+                tpl = f.read()
+            hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
+            if _USER_RE.match(self.ssh_user) and re.match(r"^[0-9A-Za-z.:,/*?!-]{0,200}$", hub_ip) and re.match(r"^[A-Za-z0-9@+/=. -]+$", self.pubkey):
+                self.setup_script = (tpl.replace("__ACCOUNT__", self.ssh_user).replace("__HUB_IP__", hub_ip)
+                                     .replace("__PUBKEY__", self.pubkey).replace("__SHA256__", self.script_sha256))
+        except OSError:
+            pass
+        self.setup_sha256 = hashlib.sha256(self.setup_script.encode("utf-8")).hexdigest() if self.setup_script else ""
         self.hostname = args.name or "gpuwatch-hub"
         self.hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
@@ -2156,6 +2175,13 @@ class Hub:
         r.restart()
         return True
 
+    def security(self, title, detail, priority=3):
+        """Something worth knowing about who uses the hub: always in the log, and to the phone when alerts are on
+        (GPUWATCH_ALERT_SECURITY=0 keeps these off the phone)."""
+        sys.stderr.write("gpuwatch: security: %s: %s\n" % (title, detail))
+        if self.alerts and self.security_alerts:
+            self.alerts.notify("gpuwatch: " + title, detail, priority, ("lock",))
+
     def install_code(self):
         """The code the Locked install command downloads the collector with. It is good for an hour and a new
         one is made every half hour, so what ends up in a machine's shell history soon opens nothing. Kept in
@@ -2183,6 +2209,8 @@ class Hub:
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
                 "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
                 "install_code": self.install_code(), "two_step": bool(self.auth.totp_secret),
+                "setup_sha256": self.setup_sha256, "session_days": round(self.auth.session_days, 2),
+                "collector_rev": COLLECTOR_REV,
                 "https_only": self.https_only, "hide_args": self.hide_args,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
@@ -2488,6 +2516,11 @@ class Alerts:
             self.error = str(getattr(e, "reason", None) or e)[:200] or e.__class__.__name__
         return self.error
 
+    def notify(self, title, message, priority=3, tags=()):
+        """Queue one message that is not about a machine's state (a sign-in, a changed machine list)."""
+        if self.server:
+            self.queue.append((str(title)[:120], str(message)[:500], priority, tuple(tags)))
+
     def _flush(self, now):
         while self.queue and now >= self.retry_at:
             before = self.error
@@ -2655,7 +2688,7 @@ class Throttle:
 
 class Auth:
     """Password login (PBKDF2 hash on disk), sessions that survive a restart, and a read-only API token."""
-    SESSION_DAYS = 30
+    SESSION_DAYS = 30           # default; GPUWATCH_SESSION_DAYS changes it (an hour to a year)
 
     def __init__(self, data_dir):
         self.path = os.path.join(data_dir, "auth.json")
@@ -2665,6 +2698,7 @@ class Auth:
         # many: per client (5, then one every 3 s) and for everyone together (10, then one a second). Guessing
         # stays impractical, and a flood of tries can neither pile up waiting threads nor keep the CPU hashing.
         self.per_client, self.everyone = Throttle(5, 3.0), Throttle(10, 1.0)
+        self.session_days = min(365.0, max(1 / 24.0, _env_float("GPUWATCH_SESSION_DAYS", self.SESSION_DAYS)))
         self.hashing = threading.BoundedSemaphore(2)
         cfg = {}
         try:
@@ -2803,7 +2837,7 @@ class Auth:
                 self._save()
             now = time.time()
             self.sessions = {k: v for k, v in self.sessions.items() if v > now}
-            self.sessions[self._sid(tok)] = now + self.SESSION_DAYS * 86400
+            self.sessions[self._sid(tok)] = now + self.session_days * 86400
             self._save_sessions()
         return tok
 
@@ -2813,6 +2847,14 @@ class Auth:
         with self.lock:
             exp = self.sessions.get(self._sid(tok))
         return bool(exp and exp > time.time())
+
+    def logout_all(self):
+        """Sign every browser out, this one included. Returns how many sessions there were."""
+        with self.lock:
+            n = len(self.sessions)
+            self.sessions = {}
+            self._save_sessions()
+        return n
 
     def logout(self, tok):
         if not tok or len(tok) > 200:
@@ -3128,7 +3170,7 @@ class Handler(BaseHTTPRequestHandler):
                            "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
-        if path == "/collector.py":           # a signed-in browser, or the short-lived code in the Locked install command
+        if path in ("/collector.py", "/setup.sh"):   # a signed-in browser, or the short-lived code in the install command
             if not (a.install_code_ok(self.headers.get("Authorization", "")) or self._authed()):
                 self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
                 return
@@ -3160,6 +3202,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, prometheus(a.snapshots()), "text/plain; version=0.0.4")
         elif path == "/collector.py":
             self._send(200, a.script.encode("utf-8"), "text/x-python; charset=utf-8")
+        elif path == "/setup.sh":
+            if a.setup_script:
+                self._send(200, a.setup_script.encode("utf-8"), "text/x-shellscript; charset=utf-8")
+            else:
+                self._send(404, {"error": "the account script is not part of this install"})
         elif path == "/api/summary":
             self._send(200, summary_all(a.snapshots()))
         elif path.startswith("/api/summary/"):
@@ -3191,6 +3238,9 @@ class Handler(BaseHTTPRequestHandler):
                                  "If that is your reverse proxy, set GPUWATCH_TRUSTED_PROXY=%s to count each visitor.\n" % (peer, peer))
             wait = a.auth.throttled(who)
             if wait:
+                if time.time() - a.last_flood_alert > 600:          # at most one message every ten minutes
+                    a.last_flood_alert = time.time()
+                    a.security("too many sign-in attempts", "Sign-in tries are being refused (latest from %s)." % who, 4)
                 self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait, bool(a.auth.totp_secret)),
                            "text/html; charset=utf-8", {"Retry-After": str(wait)})
                 return
@@ -3198,8 +3248,9 @@ class Handler(BaseHTTPRequestHandler):
             if not tok:
                 self._send(303, b"", "text/plain", {"Location": "/login?e=1"})
                 return
+            a.security("new sign-in", "Someone signed in from %s." % who)
             cookie = "gw_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s" % (
-                tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() or a.https_only else "")
+                tok, int(a.auth.session_days * 86400), "; Secure" if self._https() or a.https_only else "")
             self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
             return
         if path == "/logout":
@@ -3208,12 +3259,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True},
                        headers={"Set-Cookie": "gw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
-        if path not in ("/config", "/hostkey", "/ntfy-test"):
+        if path not in ("/config", "/hostkey", "/ntfy-test", "/logout-all"):
             self._send(404, {"error": "not found"})
             return
         # changes need: a valid session, our custom header (forces CORS preflight, which we never allow) and same origin
         if not self._authed() or self.headers.get("X-Gpuwatch") != "1" or not self._same_origin():
             self._send(403, {"error": "forbidden"})
+            return
+        if path == "/logout-all":
+            n = a.auth.logout_all()
+            a.security("everyone signed out", "Sign out everywhere was used: %d session%s ended." % (n, "" if n == 1 else "s"))
+            self._send(200, {"ok": True, "ended": n},
+                       headers={"Set-Cookie": "gw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
         if path == "/ntfy-test":
             err = a.alerts.send("gpuwatch test", "Alerts from gpuwatch will arrive here.", 3, ("bell",)) if a.alerts else "GPUWATCH_NTFY_URL is not set"
@@ -3225,6 +3282,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not a.forget_host_key(body.get("target")):
                     self._send(404, {"error": "unknown machine"})
                     return
+                a.security("new host key trusted", "The pinned SSH host key of %s was dropped; the next one it shows is trusted." % norm_target(str(body.get("target"))), 4)
                 self._send(200, {"ok": True})
                 return
             hosts = body.get("hosts")
@@ -3243,7 +3301,14 @@ class Handler(BaseHTTPRequestHandler):
                 for x in lst if isinstance(lst, list) else []:
                     if isinstance(x, dict) and not x.get("key"):
                         x["key"] = old.get(str(x.get("url", "")), "")
+        before, pins_before = list(a.hosts), json.dumps(a.pins, sort_keys=True)
         a.save_hosts(hosts, pins)
+        added, removed = [h for h in a.hosts if h not in before], [h for h in before if h not in a.hosts]
+        if added or removed:
+            a.security("machine list changed", "; ".join(x for x in (
+                "added " + ", ".join(added[:8]) if added else "", "removed " + ", ".join(removed[:8]) if removed else "") if x) + ".")
+        if json.dumps(a.pins, sort_keys=True) != pins_before:
+            a.security("pinned services changed", "The pinned services (addresses the collectors query, with their API keys) were edited.")
         self._send(200, a.config())
 
 
@@ -3323,7 +3388,7 @@ def stream(args):
             snap = source.collect()
         except Exception as e:
             snap = {"kind": "error", "error": str(e), "gpus": [], "procs": [], "host": {}}
-        snap.update(hostname=name, version=VERSION, interval=args.interval, installed=bool(args.installed))
+        snap.update(hostname=name, version=VERSION, rev=COLLECTOR_REV, interval=args.interval, installed=bool(args.installed))
         if services:
             snap["services"] = services.snapshot()
             snap["discovery"] = services.diag()

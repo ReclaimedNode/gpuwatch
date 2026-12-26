@@ -12,6 +12,8 @@ on:
 permissions:
   contents: read
   packages: write
+  id-token: write          # to sign the statement of where the image was built
+  attestations: write
 
 jobs:
   test-and-publish:
@@ -26,6 +28,7 @@ jobs:
           python3 -m py_compile gpuwatch.py
           node -e "const s=require('fs').readFileSync('dashboard.html','utf8'); new Function(s.split('<script>')[1].split('</script>')[0]);"
           sh -n docker/entrypoint.sh tests/fake-nvidia-smi
+          bash -n scripts/gpuwatch-account.sh
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
@@ -113,6 +116,7 @@ jobs:
             type=sha,format=short
 
       - name: Build and push (amd64 + arm64)
+        id: push
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -121,6 +125,20 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # A signed statement that this exact image was built by this workflow from this commit. Anyone can check it:
+      #   gh attestation verify oci://ghcr.io/reclaimednode/gpuwatch:latest --owner ReclaimedNode
+      - name: Image name in lower case
+        id: image
+        if: github.event_name != 'pull_request'
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Attest where the image was built
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

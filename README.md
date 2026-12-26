@@ -85,7 +85,9 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
    from="<hub IP>",restrict,command="python3 $HOME/.gpuwatch/gpuwatch.py --stream --installed --interval 1" ssh-ed25519 AAAA… gpuwatch-hub
    ```
 
-   The hub's key can then only start that collector and can't send code to the machine. The price: after a gpuwatch update the dashboard marks the machine (`collector v… / hub is v…`) until you run the command on it again. It keeps working in between. See [SECURITY.md](SECURITY.md).
+   **Dedicated account:** tick that as well (it needs sudo on the machine) and the command also creates the account the hub signs in as (`GPUWATCH_SSH_USER`): no admin rights, no usable password, hidden from the Mac login window, locked. It is [scripts/gpuwatch-account.sh](scripts/gpuwatch-account.sh), handed out by the hub with its key and checksum filled in. Run with `cleanup` afterwards, it takes the hub's key away from any other account on the machine; `status` shows what is in place.
+
+   The hub's key can then only start that collector and can't send code to the machine. The price: when a gpuwatch update changes the collector, the dashboard marks the machine (`collector v… update it`) until you run the command on it again. It keeps working in between, and updates that only touch the hub don't ask for it. See [SECURITY.md](SECURITY.md).
 3. Add the machine in **Manage machines**: `192.168.1.50` or `user@192.168.1.50[:port]`. Several at once works too, separated by commas.
 
 **Requirements on each machine:** an SSH server and `python3` (3.8+, standard library only).
@@ -107,6 +109,8 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 |---|---|---|
 | `GPUWATCH_PASSWORD` | generated, printed once in the log | login passphrase (stored hashed). Once the hub has started with it you can remove it from `.env`: the hash in `data/` is what counts, until you set a new one |
 | `GPUWATCH_TOTP_SECRET` | off | a base32 secret: sign-in then also asks for the 6-digit code of an authenticator app (see [Sign-in](#sign-in)) |
+| `GPUWATCH_SESSION_DAYS` | `30` | how long a sign-in lasts (an hour, `0.04`, to a year). **Manage machines** has **Sign out everywhere** |
+| `GPUWATCH_ALERT_SECURITY` | on | with ntfy set up, also send a message for a new sign-in, refused sign-in floods, a changed machine list or pinned service, a trusted host key and Sign out everywhere; `0` = only write them to the log |
 | `GPUWATCH_HTTPS_ONLY` | off | `1` = sign-in and sessions only for requests that came through HTTPS (your reverse proxy sets `X-Forwarded-Proto: https`); plain port 9180 still serves `/healthz`, and `/metrics` and `/api/summary` with the API token. With `GPUWATCH_TRUSTED_PROXY` set, only that proxy is believed |
 | `GPUWATCH_HIDE_ARGS` | off | `1` = the process list shows programs without their arguments (`python3 -m vllm.server`, `ffmpeg`), so nothing a command line carries can show up |
 | `GPUWATCH_HUB_IP` | none | this host's LAN IP, shown in the `from=` lock of the key command |
@@ -242,6 +246,14 @@ On NVIDIA machines the collector keeps two `nvidia-smi` processes running in loo
 The page reads everything through the hub (`/proxy/<machine>/stats`), so it works behind an HTTPS reverse proxy.
 
 The standalone agent of 1.x (`install.sh`, an unauthenticated HTTP service on each machine) was removed in 2.0. If you still run it somewhere, uninstall it with the 1.x `install.sh --uninstall` and add the machine to the hub instead.
+
+## Checking the image
+
+Every published image comes with a signed statement that it was built by this repository's workflow from a given commit. To check one:
+
+```sh
+gh attestation verify oci://ghcr.io/reclaimednode/gpuwatch:latest --owner ReclaimedNode
+```
 
 ## Development
 

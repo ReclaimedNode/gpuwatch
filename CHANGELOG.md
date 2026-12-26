@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.7.0
+
+### Added
+- **Dedicated account, in one command.** Under **Manage machines**, tick **Dedicated account** and the command creates the account the hub signs in as on that machine (no admin rights, no usable password, hidden from the Mac login window), installs the collector locked in its home, lets it read GPU power on a Mac, tests it, and afterwards (`cleanup`) takes the hub's key away from every other account there. It is `scripts/gpuwatch-account.sh`, which the hub hands out with its own key, address and checksum filled in, and which is checked against the hub's checksum before it runs with sudo. Linux and macOS; on TrueNAS the account has to be made in its web page first.
+- **Security events in the log and on your phone.** A new sign-in (with the address it came from), sign-in tries being refused, a changed machine list, edited pinned services, a newly trusted host key and Sign out everywhere each write a `gpuwatch: security:` line to the log and, with ntfy set up, send a message. `GPUWATCH_ALERT_SECURITY=0` keeps them in the log only.
+- **Sign out everywhere** under **Manage machines**, and `GPUWATCH_SESSION_DAYS` for how long a sign-in lasts (default 30 days, as before).
+- **Signed images and code scanning.** Each published image now carries a signed statement of the workflow and commit it was built from (`gh attestation verify oci://ghcr.io/reclaimednode/gpuwatch:latest --owner ReclaimedNode`), and CodeQL scans the Python, the dashboard's JavaScript and the workflows on every change and weekly.
+
+### Changed
+- A locked machine is only marked for an update when the collector's own code changed, not at every release. Collectors from 2.6.0 are current.
+
 ## 2.6.0
 
 A security review of the hub and the collector, and what came out of it. Nothing stops working if you change nothing; the two things worth doing afterwards are in **Added**.
