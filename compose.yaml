@@ -13,6 +13,9 @@ services:
       GPUWATCH_PASSWORD: ${GPUWATCH_PASSWORD:-}          # login passphrase (empty: one is generated and printed in the log)
       GPUWATCH_API_TOKEN: ${GPUWATCH_API_TOKEN:-}        # optional; otherwise generated (shown under Manage machines)
       GPUWATCH_TRUSTED_PROXY: ${GPUWATCH_TRUSTED_PROXY:-}  # optional: your reverse proxy's address, so sign-in tries are counted per visitor
+      GPUWATCH_TOTP_SECRET: ${GPUWATCH_TOTP_SECRET:-}    # optional: ask for an authenticator app's code at sign-in (README: Sign-in)
+      GPUWATCH_HTTPS_ONLY: ${GPUWATCH_HTTPS_ONLY:-}      # optional: 1 = sign-in and sessions only through your HTTPS reverse proxy
+      GPUWATCH_HIDE_ARGS: ${GPUWATCH_HIDE_ARGS:-}        # optional: 1 = show programs without their arguments
       GPUWATCH_DEMO_FLEET: ${GPUWATCH_DEMO_FLEET:-}      # set to 1 to try it with fake machines
       GPUWATCH_MQTT_HOST: ${GPUWATCH_MQTT_HOST:-}        # optional: MQTT broker for Home Assistant (README: Home Assistant)
       GPUWATCH_MQTT_USER: ${GPUWATCH_MQTT_USER:-}

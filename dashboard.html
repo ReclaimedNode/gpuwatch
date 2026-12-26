@@ -425,11 +425,13 @@
     const run = locked ? 'python3 $HOME/.gpuwatch/gpuwatch.py --stream --installed --interval 1' : 'python3 - --stream --interval 1';
     const line = `${from}restrict,command="${run}" ${S.pubkey}`;
     const key = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
-    // the copy comes from this hub and is checked against the hub's own checksum before it replaces the old one
-    const get = `mkdir -p ~/.gpuwatch && chmod 700 ~/.gpuwatch && curl -fsS -H "Authorization: Bearer ${/^[\w.~+\/=-]+$/.test(S.apiToken) ? S.apiToken : 'API_TOKEN'}" ${location.origin}/collector.py -o ~/.gpuwatch/new.py && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ~/.gpuwatch/new.py ${S.collectorSha} && mv ~/.gpuwatch/new.py ~/.gpuwatch/gpuwatch.py && chmod 600 ~/.gpuwatch/gpuwatch.py && `;
+    // the copy comes from this hub, with a code that stops working within the hour, and is checked against the
+    // hub's own checksum before it replaces the old one
+    const get = `mkdir -p ~/.gpuwatch && chmod 700 ~/.gpuwatch && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/collector.py -o ~/.gpuwatch/new.py && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ~/.gpuwatch/new.py ${S.collectorSha} && mv ~/.gpuwatch/new.py ~/.gpuwatch/gpuwatch.py && chmod 600 ~/.gpuwatch/gpuwatch.py && `;
     document.getElementById('authCmd').textContent = (locked ? get : '') + key;
     document.getElementById('authHelp').textContent = 'Run on each machine, as the account the hub logs in as. The key only works from the hub\'s address and can\'t forward ports or open a terminal. ' +
       (locked ? 'It can only start the collector kept in ~/.gpuwatch on that machine; what the hub sends is not run.'
+              + ' The download code in the command stops working within the hour.'
               : 'It starts python3 with the collector the hub sends, so whoever holds the hub\'s key can run code as this account: use an account without sudo, or tick Locked.') +
       (S.hubIp ? '' : ' Set GPUWATCH_HUB_IP to limit the key to the hub\'s address.');
   }
@@ -444,6 +446,7 @@
           showVersion(j.version);
           S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
           S.collectorSha = /^[0-9a-f]{64}$/.test(j.collector_sha256 || '') ? j.collector_sha256 : '';
+          S.installCode = /^[\w-]{16,64}$/.test(j.install_code || '') ? j.install_code : '';
           S.hosts = j.hosts.map(normHost).filter(Boolean);
           showMqtt(j.mqtt); showNtfy(j.ntfy);
         }
@@ -1412,6 +1415,7 @@
         const j = await (await api('/config', {cache:'no-store'})).json();
         if (Array.isArray(j.hosts) && j.hosts.join() !== S.hosts.join()) { S.hosts = j.hosts; build(); }
         showMqtt(j.mqtt); showNtfy(j.ntfy); showVersion(j.version);
+        if (/^[\w-]{16,64}$/.test(j.install_code || '') && j.install_code !== S.installCode) { S.installCode = j.install_code; showKeyCmd(); }
       } catch(e) {}
     }, 15000);
   })();

@@ -105,7 +105,10 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 
 | Variable | Default | |
 |---|---|---|
-| `GPUWATCH_PASSWORD` | generated, printed once in the log | login passphrase (stored hashed) |
+| `GPUWATCH_PASSWORD` | generated, printed once in the log | login passphrase (stored hashed). Once the hub has started with it you can remove it from `.env`: the hash in `data/` is what counts, until you set a new one |
+| `GPUWATCH_TOTP_SECRET` | off | a base32 secret: sign-in then also asks for the 6-digit code of an authenticator app (see [Sign-in](#sign-in)) |
+| `GPUWATCH_HTTPS_ONLY` | off | `1` = sign-in and sessions only for requests that came through HTTPS (your reverse proxy sets `X-Forwarded-Proto: https`); plain port 9180 still serves `/healthz`, and `/metrics` and `/api/summary` with the API token. With `GPUWATCH_TRUSTED_PROXY` set, only that proxy is believed |
+| `GPUWATCH_HIDE_ARGS` | off | `1` = the process list shows programs without their arguments (`python3 -m vllm.server`, `ffmpeg`), so nothing a command line carries can show up |
 | `GPUWATCH_HUB_IP` | none | this host's LAN IP, shown in the `from=` lock of the key command |
 | `GPUWATCH_SSH_USER` | `gpuwatch` | user for machines added without `user@` |
 | `GPUWATCH_API_TOKEN` | generated | read-only token for `/metrics` and `/api/summary` |
@@ -133,6 +136,18 @@ Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in
 | `GPUWATCH_SKIP_PORTS` | none | extra comma-separated ports never probed (arr stack, FlareSolverr and similar are skipped by default) |
 
 The `data/` volume holds the hub's SSH key, known hosts, machine list, pins, the password hash, sign-in sessions (hashed) and the 24-hour history with the energy counters. Keep it private and back it up.
+
+## Sign-in
+
+One passphrase signs in. For a second step, set `GPUWATCH_TOTP_SECRET` and the login page also asks for the 6-digit code from an authenticator app (Apple Passwords, Bitwarden / Vaultwarden, Google Authenticator, 1Password, …):
+
+1. Make a secret: `python3 -c "import base64, secrets; print(base64.b32encode(secrets.token_bytes(20)).decode())"`
+2. Put it in `.env` as `GPUWATCH_TOTP_SECRET=…` and restart the hub. Everyone is signed out.
+3. In the authenticator app, add an account by hand ("enter a setup key"): that secret, time-based, 6 digits.
+
+A code works once, and the hub's clock may be up to 30 seconds off the phone's. If the secret can't be read the hub refuses to start instead of running without it. To have accounts per person, or passkeys, put gpuwatch behind a sign-in proxy such as authentik instead; the dashboard copes with being signed out by one.
+
+Sign-in tries are limited (5 per address, then one every 3 seconds), see [SECURITY.md](SECURITY.md).
 
 ## Alerts (ntfy)
 

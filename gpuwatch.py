@@ -21,7 +21,7 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
                          POST    {"hosts": [...], "pins": {...}} to save them
   /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
   /ntfy-test             POST    send a test alert
-  /collector.py                  this file, for installing the collector on a machine (session or API token)
+  /collector.py                  this file, for installing the collector on a machine (session or install code)
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -125,6 +125,34 @@ def redact(cmd):
     cmd = _USER_PASS_RE.sub(lambda m: m.group(1) + "***", cmd)
     cmd = _PASS_FLAG_RE.sub(lambda m: m.group(1) + "***", cmd)
     return _URL_CRED_RE.sub(lambda m: m.group(1) + "***@", cmd)
+
+
+def env_on(name):
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def program_only(cmd):
+    """A command line cut down to the program: 'python3 -m vllm.server --api-key x' -> 'python3 -m vllm.server'.
+    For GPUWATCH_HIDE_ARGS: redaction is pattern matching, this shows no arguments at all."""
+    t = str(cmd or "").split()
+    if not t:
+        return ""
+    base = t[0].rsplit("/", 1)[-1]
+    if base == "Plex" and len(t) > 1 and t[1] == "Transcoder":      # a program with a space in its name
+        return "Plex Transcoder"
+    if re.match(r"^python[\d.]*$", base) and len(t) > 1:
+        if t[1] == "-m" and len(t) > 2:
+            return "%s -m %s" % (base, t[2])
+        if not t[1].startswith("-"):
+            return "%s %s" % (base, t[1].rsplit("/", 1)[-1])
+    return base
+
+
+def totp(secret, counter, digits=6):
+    """RFC 6238 code (HMAC-SHA1, as every authenticator app expects) for one 30-second step."""
+    mac = hmac.new(secret, struct.pack(">Q", counter), hashlib.sha1).digest()
+    at = mac[-1] & 15
+    return "%0*d" % (digits, (struct.unpack(">I", mac[at:at + 4])[0] & 0x7FFFFFFF) % 10 ** digits)
 
 
 def fnum(v):
@@ -1863,6 +1891,10 @@ class Remote:
         """Take one snapshot from the machine: latest values, both histories and the energy counter."""
         now = time.time()
         snap["ts"] = now
+        if self.hub.hide_args:
+            for pr in snap.get("procs") if isinstance(snap.get("procs"), list) else []:
+                if isinstance(pr, dict):
+                    pr["command"] = program_only(pr.get("command"))
         gpus = [g for g in (snap.get("gpus") if isinstance(snap.get("gpus"), list) else []) if isinstance(g, dict)]
         svcs = [x for x in (snap.get("services") if isinstance(snap.get("services"), list) else []) if isinstance(x, dict)]
         pows = [p for p in (fnum(g.get("power")) for g in gpus) if p is not None]
@@ -1988,6 +2020,9 @@ class Hub:
         # password and ntfy token are in GPUWATCH_* variables and are none of their business
         self.child_env = {k: v for k, v in os.environ.items() if not k.startswith("GPUWATCH_")}
         self.trusted_proxies = parse_nets(os.environ.get("GPUWATCH_TRUSTED_PROXY", ""))
+        self.https_only = env_on("GPUWATCH_HTTPS_ONLY")     # sessions and sign-in only over HTTPS (a proxy in front)
+        self.hide_args = env_on("GPUWATCH_HIDE_ARGS")       # show programs without their arguments
+        self.install_codes, self.install_lock = [], threading.Lock()      # [(code, good until)]
         self.proxy_hint = set()     # proxies already mentioned in the log
         self.key = os.path.join(sshdir, "id_ed25519")
         self.known_hosts = os.path.join(sshdir, "known_hosts")
@@ -2121,6 +2156,25 @@ class Hub:
         r.restart()
         return True
 
+    def install_code(self):
+        """The code the Locked install command downloads the collector with. It is good for an hour and a new
+        one is made every half hour, so what ends up in a machine's shell history soon opens nothing. Kept in
+        memory only."""
+        now = time.time()
+        with self.install_lock:
+            self.install_codes = [(c, t) for c, t in self.install_codes if t > now]
+            if not self.install_codes or self.install_codes[-1][1] - now < 1800:
+                self.install_codes.append((secrets.token_urlsafe(18), now + 3600))
+            return self.install_codes[-1][0]
+
+    def install_code_ok(self, header):
+        if not header or not header.startswith("Bearer "):
+            return False
+        got, now = header[7:].strip().encode(), time.time()
+        with self.install_lock:
+            codes = [c for c, t in self.install_codes if t > now]
+        return any([hmac.compare_digest(got, c.encode()) for c in codes])
+
     def config(self):
         # keys are write-only: the page sees that a key is set, never the key itself
         pins = {t: [{"name": x["name"], "url": x["url"], "has_key": bool(x.get("key"))} for x in v]
@@ -2128,6 +2182,8 @@ class Hub:
         return {"mode": "hub", "hosts": self.hosts, "self": self.hostname, "version": VERSION,
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
                 "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
+                "install_code": self.install_code(), "two_step": bool(self.auth.totp_secret),
+                "https_only": self.https_only, "hide_args": self.hide_args,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
 
@@ -2542,6 +2598,14 @@ def parse_nets(text):
     return nets
 
 
+def in_nets(addr, nets):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip in n for n in nets)
+
+
 def client_ip(peer, forwarded, trusted):
     """The address a sign-in try is counted against. The connection's own address, unless that is a reverse
     proxy named in GPUWATCH_TRUSTED_PROXY: then the last address in its X-Forwarded-For that is not a trusted
@@ -2642,6 +2706,21 @@ class Auth:
             print("gpuwatch: generated login password (shown once):  %s" % pw, flush=True)
             print("set GPUWATCH_PASSWORD in the compose file to choose your own", flush=True)
             print("=" * 72, flush=True)
+        # optional second step: a time-based code from an authenticator app
+        self.totp_secret, self.totp_last = None, 0
+        raw = re.sub(r"[\s-]", "", os.environ.get("GPUWATCH_TOTP_SECRET", "")).upper()
+        if raw:
+            try:
+                self.totp_secret = base64.b32decode(raw + "=" * (-len(raw) % 8))
+                if len(self.totp_secret) < 10:
+                    raise ValueError("too short")
+            except Exception:
+                # not signing in at all is better than signing in without the second step that was asked for
+                raise SystemExit("gpuwatch: GPUWATCH_TOTP_SECRET is not a base32 secret of at least 16 characters (see the README)")
+        mark = hashlib.sha256(self.totp_secret).hexdigest() if self.totp_secret else ""
+        if cfg.get("totp", "") != mark:
+            self.sessions = {}                         # second step added, changed or removed: sign everyone out
+            cfg["totp"] = mark
         env_tok = os.environ.get("GPUWATCH_API_TOKEN", "")
         cfg["api_token"] = env_tok or cfg.get("api_token") or secrets.token_urlsafe(24)
         self.api_token = cfg["api_token"]
@@ -2694,12 +2773,28 @@ class Auth:
         """0 if this client may try a password now, else the seconds to wait. Every call that returns 0 counts as a try."""
         return self.per_client.take(str(client)) or self.everyone.take("")
 
-    def login(self, pw):
+    def code_ok(self, code, now=None):
+        """The authenticator code, if one is asked for: this 30-second step or the one either side of it, and no
+        step twice (a code seen over someone's shoulder can't be used again)."""
+        if not self.totp_secret:
+            return True
+        code = re.sub(r"\s", "", str(code or ""))
+        if not re.match(r"^\d{6}$", code):
+            return False
+        step = int((time.time() if now is None else now) // 30)
+        with self.lock:
+            for c in (step - 1, step, step + 1):
+                if c > self.totp_last and hmac.compare_digest(totp(self.totp_secret, c).encode(), code.encode()):
+                    self.totp_last = c
+                    return True
+        return False
+
+    def login(self, pw, code=""):
         if not pw or len(pw) > 256:
             return None
         with self.hashing:                # at most two password hashes at a time
             ok = self._verify(pw, self.pw)
-        if not ok:
+        if not ok or not self.code_ok(code):
             return None
         tok = secrets.token_urlsafe(32)
         with self.lock:
@@ -2741,12 +2836,18 @@ h1{font-size:16px;margin:0 0 16px;color:#3fdc5d}input{width:100%;box-sizing:bord
 border:1px solid #2c333b;border-radius:4px;padding:8px}button{margin-top:12px;width:100%;font:inherit;padding:8px;background:#1d9a2c;
 color:#000;border:0;border-radius:4px;cursor:pointer}.e{color:#ff5f56;margin-top:10px;font-size:12px}</style></head>
 <body><form method="post" action="/login"><h1>gpuwatch</h1>
-<input type="password" name="password" placeholder="password" autofocus autocomplete="current-password">
+<input type="password" name="password" placeholder="password" autofocus autocomplete="current-password">{{CODE}}
 <button type="submit">Sign in</button>{{ERR}}</form></body></html>"""
+CODE_FIELD = ('<input style="margin-top:8px" type="text" name="code" placeholder="6-digit code" inputmode="numeric" '
+              'maxlength="7" autocomplete="one-time-code">')
+NEEDS_HTTPS = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gpuwatch</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0c0e;
+color:#e4e4e4;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"><p style="max-width:420px;line-height:1.5">This address is not
+encrypted, so gpuwatch does not take sign-ins here. Use its https address.</p></body></html>"""
 
 
-def login_page(err=""):
-    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").encode()
+def login_page(err="", code=False):
+    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").replace("{{CODE}}", CODE_FIELD if code else "").encode()
 
 
 # ----------------------------------------------------------------------------- Prometheus / Homepage
@@ -2969,6 +3070,16 @@ class Handler(BaseHTTPRequestHandler):
     def _https(self):
         return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
+    def _plain(self):
+        """True where GPUWATCH_HTTPS_ONLY forbids a session: the request did not come through HTTPS. With
+        GPUWATCH_TRUSTED_PROXY set, only that proxy is believed about it."""
+        a = self.hub
+        if not a.https_only:
+            return False
+        if a.trusted_proxies and not in_nets(self.client_address[0], a.trusted_proxies):
+            return True                      # not from the proxy: whatever its headers say
+        return not self._https()
+
     def _cookie(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
@@ -2977,7 +3088,7 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
-        return self.hub.auth.valid(self._cookie())
+        return not self._plain() and self.hub.auth.valid(self._cookie())
 
     def _same_origin(self):
         origin = self.headers.get("Origin")
@@ -3009,10 +3120,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
         if path == "/login":
-            self._send(200, login_page("Wrong password" if "e=1" in self.path else ""), "text/html; charset=utf-8")
+            two = bool(a.auth.totp_secret)
+            if self._plain():
+                self._send(200, NEEDS_HTTPS.encode(), "text/html; charset=utf-8")
+            else:
+                self._send(200, login_page(("Wrong password or code" if two else "Wrong password") if "e=1" in self.path else "", two),
+                           "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
-        if path in ("/metrics", "/collector.py") or path.startswith("/api/summary"):
+        if path == "/collector.py":           # a signed-in browser, or the short-lived code in the Locked install command
+            if not (a.install_code_ok(self.headers.get("Authorization", "")) or self._authed()):
+                self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+        elif path == "/metrics" or path.startswith("/api/summary"):
             if not (a.auth.token_ok(self.headers.get("Authorization", "")) or self._authed()):
                 self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
                 return
@@ -3060,6 +3180,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._same_origin():
                 self._send(403, {"error": "bad origin"})
                 return
+            if self._plain():
+                self._send(403, NEEDS_HTTPS.encode(), "text/html; charset=utf-8")
+                return
             peer, fwd = self.client_address[0], self.headers.get("X-Forwarded-For")
             who = client_ip(peer, fwd, a.trusted_proxies)
             if fwd and who == peer and peer not in a.proxy_hint and len(a.proxy_hint) < 4:
@@ -3068,15 +3191,15 @@ class Handler(BaseHTTPRequestHandler):
                                  "If that is your reverse proxy, set GPUWATCH_TRUSTED_PROXY=%s to count each visitor.\n" % (peer, peer))
             wait = a.auth.throttled(who)
             if wait:
-                self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait),
+                self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait, bool(a.auth.totp_secret)),
                            "text/html; charset=utf-8", {"Retry-After": str(wait)})
                 return
-            tok = a.auth.login((form.get("password") or [""])[0])
+            tok = a.auth.login((form.get("password") or [""])[0], (form.get("code") or [""])[0])
             if not tok:
                 self._send(303, b"", "text/plain", {"Location": "/login?e=1"})
                 return
             cookie = "gw_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s" % (
-                tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() else "")
+                tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() or a.https_only else "")
             self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
             return
         if path == "/logout":

@@ -598,6 +598,34 @@ class AuthStore(unittest.TestCase):
         self.assertEqual(ip("192.168.1.5", "10.0.0.7, garbage", nets), "192.168.1.5")
         self.assertEqual(ip("192.168.1.5", "192.168.1.5", nets), "192.168.1.5")
 
+    def test_authenticator_code(self):
+        self.assertEqual(gw.totp(b"12345678901234567890", 59 // 30), "287082")         # RFC 6238 test vector
+        secret = "JBSW Y3DP-EHPK 3PXP jbswy3dp"
+        tok = gw.Auth(self.dir).login("correct horse")
+        with mock.patch.dict(os.environ, {"GPUWATCH_TOTP_SECRET": secret}):
+            a = gw.Auth(self.dir)
+            self.assertFalse(a.valid(tok))                         # turning it on signs everyone out
+            now = time.time()
+            good = gw.totp(a.totp_secret, int(now // 30))
+            for bad in ("", "abcdef", "12345", str((int(good) + 1) % 1000000).zfill(6)):
+                self.assertIsNone(a.login("correct horse", bad), bad)
+            self.assertIsNone(a.login("wrong", good))
+            self.assertTrue(a.login("correct horse", good[:3] + " " + good[3:]))
+            self.assertIsNone(a.login("correct horse", good))      # a code works once
+            self.assertTrue(a.code_ok(gw.totp(a.totp_secret, int(now // 30) + 1), now))      # a clock a step off
+            self.assertFalse(a.code_ok(gw.totp(a.totp_secret, int(now // 30) + 3), now))
+            self.assertTrue(gw.Auth(self.dir).totp_secret)         # same secret: nobody is signed out again
+        for bad in ("not base32!", "ABCD"):
+            with mock.patch.dict(os.environ, {"GPUWATCH_TOTP_SECRET": bad}):
+                self.assertRaises(SystemExit, gw.Auth, self.dir)   # asked for and unusable: don't start without it
+
+    def test_programs_without_arguments(self):
+        for cmd, want in (("/usr/bin/python3 -m vllm.entrypoints.openai.api_server --api-key sk-x", "python3 -m vllm.entrypoints.openai.api_server"),
+                          ("/opt/venv/bin/python /srv/app/serve.py --weird-secret-flag hunter2", "python serve.py"),
+                          ("/usr/lib/ffmpeg/bin/ffmpeg -i rtsp://admin:pw@10.0.0.5/live", "ffmpeg"),
+                          ("VLLM::EngineCore", "VLLM::EngineCore"), ("", ""), (None, "")):
+            self.assertEqual(gw.program_only(cmd), want)
+
     def test_api_token(self):
         a = gw.Auth(self.dir)
         self.assertTrue(a.token_ok("Bearer " + a.api_token))
@@ -1120,6 +1148,7 @@ class HubHttp(unittest.TestCase):
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.cookie = cls.login("ci passphrase")
+        cls.hub.auth.per_client, cls.hub.auth.everyone = gw.Throttle(1000, 0.01), gw.Throttle(1000, 0.01)   # the limits have their own tests
         deadline = time.time() + 5
         while time.time() < deadline and any(s is None for _, s, _ in cls.hub.snapshots()):
             time.sleep(0.1)
@@ -1221,12 +1250,53 @@ class HubHttp(unittest.TestCase):
 
     def test_the_collector_can_be_downloaded_for_a_locked_install(self):
         self.assertEqual(self.req("GET", "/collector.py")[0], 401)
-        st, _, body = self.req("GET", "/collector.py", headers={"Authorization": "Bearer apitoken"})
+        self.assertEqual(self.req("GET", "/collector.py", headers={"Authorization": "Bearer apitoken"})[0], 401)
+        code = self.get("/config")[1]["install_code"]
+        self.assertEqual(self.get("/config")[1]["install_code"], code)        # the same one until it is half an hour old
+        st, _, body = self.req("GET", "/collector.py", headers={"Authorization": "Bearer " + code})
         self.assertEqual(st, 200)
+        with mock.patch("time.time", return_value=time.time() + 1900):
+            newer = self.hub.install_code()
+            self.assertNotEqual(newer, code)
+            self.assertTrue(self.hub.install_code_ok("Bearer " + code))     # the older one works until its hour is up
+        with mock.patch("time.time", return_value=time.time() + 3700):
+            self.assertFalse(self.hub.install_code_ok("Bearer " + code))
+            self.assertTrue(self.hub.install_code_ok("Bearer " + newer))
         with open(gw.__file__, "rb") as f:
             self.assertEqual(body, f.read())
         import hashlib
         self.assertEqual(self.get("/config")[1]["collector_sha256"], hashlib.sha256(body).hexdigest())
+
+    def test_https_only_takes_no_session_over_plain_http(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        with mock.patch.object(self.hub, "https_only", True):
+            self.assertEqual(self.get("/config")[0], 401)
+            self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 200)
+            st, h, body = self.req("POST", "/login", "password=ci+passphrase", form)
+            self.assertEqual(st, 403)
+            self.assertNotIn("Set-Cookie", h)
+            self.assertIn(b"not\nencrypted", body)
+            self.assertNotIn(b"<form", self.req("GET", "/login")[2])
+            st, h, _ = self.req("POST", "/login", "password=ci+passphrase", dict(form, **{"X-Forwarded-Proto": "https"}))
+            self.assertIn("Secure", h["Set-Cookie"])
+            self.assertEqual(self.req("GET", "/metrics", headers={"Authorization": "Bearer apitoken"})[0], 200)   # the token still works
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("10.9.9.9")):
+                self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 401)   # only the proxy is believed
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("127.0.0.1")):
+                self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 200)
+        self.assertEqual(self.get("/config")[0], 200)
+
+    def test_arguments_can_be_hidden(self):
+        with mock.patch.object(self.hub, "hide_args", True):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                cmds = [p["command"] for p in self.get("/proxy/10.0.0.10/stats")[1]["procs"]]
+                if not any("rtsp" in c for c in cmds):
+                    break
+                time.sleep(0.1)
+            self.assertIn("ffmpeg", cmds)
+            self.assertIn("Plex Transcoder", cmds)
+            self.assertFalse([c for c in cmds if "rtsp" in c])
 
     def test_child_processes_do_not_get_the_secrets(self):
         self.assertIn("GPUWATCH_PASSWORD", os.environ)
