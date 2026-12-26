@@ -209,6 +209,8 @@
   .keyp .row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
   .keyp input{font:inherit;color:var(--fg);background:#161a1f;border:1px solid #2c333b;border-radius:3px;padding:3px 7px;width:340px}
   .keyp .addrow{margin:2px 0 12px}
+  .keyp input[type=checkbox]{width:auto;padding:0;margin:0 6px 0 0;vertical-align:-2px}
+  .keyp .row label{cursor:pointer}
   .hh .rm{visibility:hidden}
   body.manage .hh .rm{visibility:visible}
   #manageBtn.on{border-color:var(--cyan);color:var(--cyan)}
@@ -242,7 +244,9 @@
   <div class="hubkey">
   <div><span class="c">Hub public key</span> <span class="d">— authorize it on each machine for the SSH user the hub logs in as</span></div>
   <pre id="pubkey"></pre>
-  <div class="d">Run on each machine, as the account the hub logs in as. The key only works from the hub's address, can't forward ports or open a terminal, and can only start the collector:</div>
+  <div class="row"><label><input type="checkbox" id="lockMode"> <span class="c">Locked</span> <span class="d">— keep the collector on the machine, so the hub's key can only start it and can't send code. Run the command again after a gpuwatch update.</span></label></div>
+  <div class="row"><label><input type="checkbox" id="hubLocal"> <span class="d">this machine is the one the hub runs on (Docker connects from 172.16.0.0/12)</span></label></div>
+  <div class="d" id="authHelp"></div>
   <pre id="authCmd"></pre>
   <div class="row"><button id="copyCmd">Copy command</button><button id="copyKey">Copy key</button><span id="copied" class="g"></span></div>
   <div class="d">Macs: turn on System Settings → General → Sharing → Remote Login. Optional, for GPU clock/power on Macs (allows only this exact command):</div>
@@ -328,6 +332,7 @@
     j = (j && typeof j === 'object') ? j : {};
     const h = j.host || {};
     const o = {kind: strOr(j.kind, 20), hostname: strOr(j.hostname, 80), error: strOr(j.error, 300), power_metrics: !!j.power_metrics,
+               version: strOr(j.version, 20), installed: !!j.installed,
                energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
                host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total),
                       swap_used: numOr(h.swap_used), swap_total: numOr(h.swap_total), stall: numOr(h.mem_stall),
@@ -411,7 +416,25 @@
     document.getElementById('ntfySt').textContent = msg;
     btn.disabled = false;
   }
-  function showVersion(v){ if (v) document.getElementById('ver').textContent = 'v' + String(v).slice(0, 20); }
+  function showVersion(v){ if (v) { S.version = String(v).slice(0, 20); document.getElementById('ver').textContent = 'v' + S.version; } }
+  // The line for authorized_keys. Either way the key only works from the hub's address and can't forward ports or
+  // open a terminal. Unlocked, it starts python3 with the collector the hub sends; locked, the copy on the machine.
+  function showKeyCmd(){
+    const locked = document.getElementById('lockMode').checked, local = document.getElementById('hubLocal').checked;
+    const from = S.hubIp ? `from="${S.hubIp}${local ? ',172.16.0.0/12' : ''}",` : '';
+    const run = locked ? 'python3 $HOME/.gpuwatch/gpuwatch.py --stream --installed --interval 1' : 'python3 - --stream --interval 1';
+    const line = `${from}restrict,command="${run}" ${S.pubkey}`;
+    const key = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+    // the copy comes from this hub, with a code that stops working within the hour, and is checked against the
+    // hub's own checksum before it replaces the old one
+    const get = `mkdir -p ~/.gpuwatch && chmod 700 ~/.gpuwatch && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/collector.py -o ~/.gpuwatch/new.py && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ~/.gpuwatch/new.py ${S.collectorSha} && mv ~/.gpuwatch/new.py ~/.gpuwatch/gpuwatch.py && chmod 600 ~/.gpuwatch/gpuwatch.py && `;
+    document.getElementById('authCmd').textContent = (locked ? get : '') + key;
+    document.getElementById('authHelp').textContent = 'Run on each machine, as the account the hub logs in as. The key only works from the hub\'s address and can\'t forward ports or open a terminal. ' +
+      (locked ? 'It can only start the collector kept in ~/.gpuwatch on that machine; what the hub sends is not run.'
+              + ' The download code in the command stops working within the hour.'
+              : 'It starts python3 with the collector the hub sends, so whoever holds the hub\'s key can run code as this account: use an account without sudo, or tick Locked.') +
+      (S.hubIp ? '' : ' Set GPUWATCH_HUB_IP to limit the key to the hub\'s address.');
+  }
   async function loadHosts(){
     try {
       const r = await fetch('/config', {cache:'no-store', credentials:'same-origin'});
@@ -422,6 +445,8 @@
           S.pubkey = j.pubkey || ''; S.sshUser = j.ssh_user || '';
           showVersion(j.version);
           S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
+          S.collectorSha = /^[0-9a-f]{64}$/.test(j.collector_sha256 || '') ? j.collector_sha256 : '';
+          S.installCode = /^[\w-]{16,64}$/.test(j.install_code || '') ? j.install_code : '';
           S.hosts = j.hosts.map(normHost).filter(Boolean);
           showMqtt(j.mqtt); showNtfy(j.ntfy);
         }
@@ -430,10 +455,7 @@
     document.getElementById('mode').textContent = `agentless over SSH (default user ${S.sshUser})`;
     document.getElementById('addHost').placeholder = `add machine  e.g. 192.168.1.50 or ${S.sshUser === 'root' ? 'gpuwatch' : 'root'}@192.168.1.51`;
     document.getElementById('pubkey').textContent = S.pubkey;
-    const from = S.hubIp ? `from="${S.hubIp},172.16.0.0/12",` : '';
-    const line = `${from}restrict,command="python3 - --stream --interval 1" ${S.pubkey}`;
-    document.getElementById('authCmd').textContent =
-      `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+    showKeyCmd();
     document.getElementById('sudoCmd').textContent =
       `echo "$USER ALL=(root) NOPASSWD: /usr/bin/powermetrics --samplers gpu_power\\,thermal -i 1000 -n 1" | sudo tee /etc/sudoers.d/gpuwatch >/dev/null && sudo chmod 440 /etc/sudoers.d/gpuwatch && sudo visudo -cf /etc/sudoers.d/gpuwatch`;
     document.getElementById('apiTok').textContent = S.apiToken;
@@ -650,10 +672,11 @@
       `GPU power <b>${nn.power == null ? 'N/A' : Math.round(nn.power) + ' W'}</b>` +
       (j.energy_wh != null ? ` · energy <b>${fmtWh(j.energy_wh)}</b> since ${esc(sinceDay(j.energy_since))}` : '') +
       (nn.tps > 0 ? ` · <b>${nn.tps.toFixed(1)} tok/s</b>` : '') + (eff ? ` · efficiency <b>${eff}</b>` : ''));
-    e.note.textContent = j.kind === 'apple'
+    e.note.textContent = (j.kind === 'apple'
       ? 'Apple Silicon has no per-process GPU memory accounting: processes below are the top users of unified memory (footprint).' +
-        (j.power_metrics ? '' : '  Clock/power need powermetrics: run as root, or allow passwordless sudo for /usr/bin/powermetrics (see README).')
-      : '';
+        (j.power_metrics ? '' : '  Clock/power need powermetrics: run as root, or allow passwordless sudo for /usr/bin/powermetrics (see README).') + '\n'
+      : '') + (j.installed ? `Collector: installed on this machine (v${j.version}), locked: the hub's key can only start it.`
+                           : 'Collector: sent by the hub each time (not locked, see Manage machines).');
 
     // charts
     const want = gpus.map(g => String(g.index));
@@ -749,6 +772,8 @@
       const sz = p ? (p.gpu_mem != null ? p.gpu_mem : p.host_mem) : 0;
       if (p && sz > 1073741824) out.push(`<span class="chip proc" title="${esc(p.command)}"><b>process</b>${esc(shortCmd(p.command))} <i>· ${gi1(sz)}</i></span>`);
     }
+    if (j.installed && S.version && j.version && j.version !== S.version)
+      out.unshift(`<span class="chip warn" title="The collector installed on this machine is not the hub's version. It keeps working; run the Locked command from Manage machines on it again to update."><span class="dot"></span><b>collector v${esc(j.version)}</b>hub is v${esc(S.version)}</span>`);
     if (ho.pressure === 'warning' || ho.pressure === 'critical')
       out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
@@ -1350,6 +1375,12 @@
     window.addEventListener('resize', () => { for (const h of S.hosts) { render(h); drawWin(h); } });
     document.getElementById('expAll').onclick = () => S.hosts.forEach(h => setExpanded(h, true));
     document.getElementById('colAll').onclick = () => S.hosts.forEach(h => setExpanded(h, false));
+    for (const [id, k] of [['lockMode', 'locked'], ['hubLocal', 'hubLocal']]) {
+      const box = document.getElementById(id);
+      box.checked = !!store.get(k, false);
+      box.onchange = () => { store.set(k, box.checked); showKeyCmd(); };
+    }
+    showKeyCmd();
     const kp = document.getElementById('keyPanel');
     const mb = document.getElementById('manageBtn');
     document.getElementById('pinAdd').onclick = () => {
@@ -1384,6 +1415,7 @@
         const j = await (await api('/config', {cache:'no-store'})).json();
         if (Array.isArray(j.hosts) && j.hosts.join() !== S.hosts.join()) { S.hosts = j.hosts; build(); }
         showMqtt(j.mqtt); showNtfy(j.ntfy); showVersion(j.version);
+        if (/^[\w-]{16,64}$/.test(j.install_code || '') && j.install_code !== S.installCode) { S.installCode = j.install_code; showKeyCmd(); }
       } catch(e) {}
     }, 15000);
   })();

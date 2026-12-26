@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.6.0
+
+A security review of the hub and the collector, and what came out of it. Nothing stops working if you change nothing; the two things worth doing afterwards are in **Added**.
+
+### Added
+- **Locked machines.** Until now the hub's SSH key started `python3` on each machine with the collector the hub sent, so whoever held that key, or took over the hub, could run their own code there. Tick **Locked** under **Manage machines** and the command also puts a copy of the collector in `~/.gpuwatch/` on the machine (downloaded from the hub, checked against the hub's SHA-256) and makes the key start that copy. What the hub sends is then read for the pinned services only and never run. After an update the dashboard shows `collector v… / hub is v…` on machines whose copy is older; they keep working until you run the command again. The expanded card says which way each machine runs.
+- **`GPUWATCH_TRUSTED_PROXY`**: behind a reverse proxy, sign-in tries are counted per visitor (from the proxy's `X-Forwarded-For`) instead of all against the proxy's address. The log names the address to set at the first sign-in that comes through a proxy.
+- `/collector.py` serves the collector for the Locked install, to a session or to the download code in the install command. That code is replaced every half hour and stops working after an hour, so what stays in a machine's shell history opens nothing.
+- **A second step at sign-in (optional).** Set `GPUWATCH_TOTP_SECRET` and the login page also asks for the 6-digit code of an authenticator app. A code works once; turning it on, off or changing it signs everyone out.
+- **`GPUWATCH_HTTPS_ONLY=1`**: sign-in and sessions only for requests that came through your HTTPS reverse proxy. On plain port 9180 the login page says to use the https address; `/healthz` and the API token keep working there.
+- **`GPUWATCH_HIDE_ARGS=1`**: the process list shows programs without their arguments. Redaction is pattern matching; this leaves nothing to match.
+- `GPUWATCH_PASSWORD` can be taken out of `.env` after the first start (it always could: only the hash in `data/` is used after that). `.env.example` and the README now say so.
+
+### Security
+- **A flood of wrong passwords could take the dashboard down.** Every failed sign-in kept a thread waiting its turn for a delay, with no limit on how many: 150 wrong passwords sent at once left 150 threads waiting for minutes, enough to hit the container's process limit, which the SSH sessions to the machines share. Sign-in tries are now counted before the password is looked at and refused straight away (HTTP 429) once there are too many: 5 per client address and then one every 3 seconds, 10 for everyone together and then one a second. No more than two password hashes are computed at a time.
+- **The web server works on at most 128 requests at once, 48 per client address.** A connection over the limit is closed instead of getting a thread, so connections left hanging can't use up the process limit either.
+- **The collector no longer follows redirects.** A service on a machine could answer a probe with a redirect to another host, and the collector would fetch that address and send a pinned service's API key along with it.
+- **The example passphrase from `.env.example` is refused.** It is public. With it in `GPUWATCH_PASSWORD` the hub now ignores it, says so in the log and generates a passphrase as if none was set. A passphrase under 12 characters gets a warning in the log.
+- **The key command no longer allows `172.16.0.0/12` on every machine.** That range is only needed on the machine the hub itself runs on (Docker connects from it) and is now behind a checkbox. Lines already installed keep it until the command is run again.
+- **ssh and ssh-keygen start without the hub's settings.** They used to inherit the login password, API token, MQTT password and ntfy token in their environment.
+- More command-line secrets are hidden on the machine: `Authorization: Basic …` (and any other scheme), `-u user:password`, `--pass`, `--passphrase` and `sshpass -p`.
+- The `Server` header no longer gives the gpuwatch and Python versions to someone who has not signed in.
+- Files the hub writes are created for its own user only (`umask 077`, which now covers `known_hosts` too), and the container's start-up no longer follows a symbolic link in `/data` when it hands the folder to `nobody`.
+- ssh is told to use the key only (`PreferredAuthentications=publickey`) and not to take extra host keys from a server (`UpdateHostKeys=no`).
+- The image is built from a base image pinned by digest. The build pins every GitHub Action to a commit instead of a tag, stops leaving the checkout token in the working copy, and fails on known high-severity vulnerabilities in the image, not only critical ones.
+
+### Changed
+- [SECURITY.md](SECURITY.md) is rewritten to cover all of the above, and says plainly what the hub's SSH key is worth on a machine that is not locked.
+
 ## 2.5.0
 
 ### Added

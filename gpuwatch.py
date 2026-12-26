@@ -7,6 +7,8 @@ This one file is both halves:
   hub        (--hub)     the web server. Keeps one SSH session per machine, pipes this file into the
                          remote python3 and reads one JSON snapshot per line back.
   collector  (--stream)  what runs on each machine, in memory, for as long as the SSH session lasts.
+                         With --installed it is a copy kept on the machine: what the hub pipes in is then
+                         only read for the pinned services and never run.
       NVIDIA (Linux):        nvidia-smi (plus /proc/meminfo where the GPU shares the system's memory: DGX Spark)
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), powermetrics (clock/power, root only)
@@ -19,6 +21,7 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
                          POST    {"hosts": [...], "pins": {...}} to save them
   /hostkey               POST    {"target": "..."} forget a machine's pinned SSH host key
   /ntfy-test             POST    send a test alert
+  /collector.py                  this file, for installing the collector on a machine (session or install code)
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -28,9 +31,11 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
 Standard library only. Python 3.8+.
 """
 import argparse
+import ast
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -52,7 +57,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -99,11 +104,15 @@ def parse_size(s):
 #   --api-key X, --hf-token=X, OPENAI_API_KEY=X, AWS_SECRET_ACCESS_KEY=X, Authorization: Bearer X
 # Names that merely contain such a word (--max-tokens, --api-key-file, --tokenizer) are left alone.
 _SECRET_WORDS = (r"api[-_]?key|apikey|access[-_]?token|auth[-_]?token|token|secret(?:[-_](?:access[-_])?key)?|"
-                 r"password|passwd|pwd|bearer|credentials?|private[-_]?key")
+                 r"password|passwd|pwd|passphrase|bearer|credentials?|private[-_]?key")
 _SECRET_RE = re.compile(
     r"(?i)((?:--?)?\b[\w.-]*?(?:" + _SECRET_WORDS + r")(?:\s*[=:]\s*|\s+))(\"[^\"]*\"|'[^']*'|\S+)")
 _ENV_KEY_RE = re.compile(r"(\b[A-Z][A-Z0-9_]*_KEY=)(\"[^\"]*\"|'[^']*'|\S+)")      # STRIPE_KEY=..., SIGNING_KEY=...
 _URL_CRED_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@")
+# an Authorization header of any scheme (Basic carries the password itself), and curl-style -u user:password
+_AUTH_HDR_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|negotiate)\s+)?)\S+")
+_USER_PASS_RE = re.compile(r"((?:^|\s)(?:-u|--user)(?:\s+|=)[^\s:]+:)\S+")
+_PASS_FLAG_RE = re.compile(r"((?:^|\s)--?[\w-]*pass(?:\s+|=)|\bsshpass\s+-p\s*)(\"[^\"]*\"|'[^']*'|\S+)")     # --pass X, sshpass -p X
 
 
 def redact(cmd):
@@ -112,7 +121,38 @@ def redact(cmd):
         return cmd
     cmd = _SECRET_RE.sub(lambda m: m.group(1) + "***", str(cmd))
     cmd = _ENV_KEY_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _AUTH_HDR_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _USER_PASS_RE.sub(lambda m: m.group(1) + "***", cmd)
+    cmd = _PASS_FLAG_RE.sub(lambda m: m.group(1) + "***", cmd)
     return _URL_CRED_RE.sub(lambda m: m.group(1) + "***@", cmd)
+
+
+def env_on(name):
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def program_only(cmd):
+    """A command line cut down to the program: 'python3 -m vllm.server --api-key x' -> 'python3 -m vllm.server'.
+    For GPUWATCH_HIDE_ARGS: redaction is pattern matching, this shows no arguments at all."""
+    t = str(cmd or "").split()
+    if not t:
+        return ""
+    base = t[0].rsplit("/", 1)[-1]
+    if base == "Plex" and len(t) > 1 and t[1] == "Transcoder":      # a program with a space in its name
+        return "Plex Transcoder"
+    if re.match(r"^python[\d.]*$", base) and len(t) > 1:
+        if t[1] == "-m" and len(t) > 2:
+            return "%s -m %s" % (base, t[2])
+        if not t[1].startswith("-"):
+            return "%s %s" % (base, t[1].rsplit("/", 1)[-1])
+    return base
+
+
+def totp(secret, counter, digits=6):
+    """RFC 6238 code (HMAC-SHA1, as every authenticator app expects) for one 30-second step."""
+    mac = hmac.new(secret, struct.pack(">Q", counter), hashlib.sha1).digest()
+    at = mac[-1] & 15
+    return "%0*d" % (digits, (struct.unpack(">I", mac[at:at + 4])[0] & 0x7FFFFFFF) % 10 ** digits)
 
 
 def fnum(v):
@@ -125,7 +165,9 @@ def fnum(v):
 def write_private(path, obj, indent=None):
     """Write JSON readable only by this user, replacing the old file in one step."""
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)          # also when a leftover .tmp with wider permissions was reused
     with os.fdopen(fd, "w") as f:
         json.dump(obj, f, indent=indent)
     os.replace(tmp, path)
@@ -941,7 +983,17 @@ CHECK_SECONDS = 30      # TCP liveness check of services already found
 RETRY_SECONDS = (30, 60, 120, 240, 480, 960)   # a new port that isn't a known service yet: a big model can take a while to load
 REFRESH_SECONDS = 300   # re-read a known service's version / model list (one request to an endpoint it has)
 DROP_AFTER = 3          # failed checks before a service is dropped until the next full scan
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A request goes to the address it was made for and nowhere else: following a redirect would send
+    a pinned service's API key, or the ntfy token, to whatever host the answer names."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 KIND_LABEL = {"vllm": "vLLM", "mlxserve": "mlx-serve", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
               "invokeai": "InvokeAI", "comfyui": "ComfyUI", "plex": "Plex", "jellyfin": "Jellyfin", "frigate": "Frigate",
               "custom": "service"}
@@ -1839,6 +1891,10 @@ class Remote:
         """Take one snapshot from the machine: latest values, both histories and the energy counter."""
         now = time.time()
         snap["ts"] = now
+        if self.hub.hide_args:
+            for pr in snap.get("procs") if isinstance(snap.get("procs"), list) else []:
+                if isinstance(pr, dict):
+                    pr["command"] = program_only(pr.get("command"))
         gpus = [g for g in (snap.get("gpus") if isinstance(snap.get("gpus"), list) else []) if isinstance(g, dict)]
         svcs = [x for x in (snap.get("services") if isinstance(snap.get("services"), list) else []) if isinstance(x, dict)]
         pows = [p for p in (fnum(g.get("power")) for g in gpus) if p is not None]
@@ -1897,6 +1953,7 @@ class Remote:
             script = self.hub.script.replace('PINS_JSON = "[]"', "PINS_JSON = %r" % json.dumps(self.hub.pins.get(self.target, [])), 1)
             cmd = ["ssh", "-F", "/dev/null", "-T", "-i", self.hub.key, "-p", port,
                    "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
+                   "-o", "PreferredAuthentications=publickey", "-o", "UpdateHostKeys=no",
                    "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + self.hub.known_hosts,
                    "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
                    "-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "Tunnel=no",
@@ -1906,7 +1963,7 @@ class Remote:
             errlines = deque(maxlen=6)
             got = False
             try:
-                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.hub.child_env,
                                      stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
                 self.proc = p
 
@@ -1959,15 +2016,24 @@ class Hub:
         os.makedirs(sshdir, mode=0o700, exist_ok=True)
         self.ssh_user = args.ssh_user or os.environ.get("GPUWATCH_SSH_USER") or "root"
         self.remote_args = os.environ.get("GPUWATCH_REMOTE_ARGS", "")
+        # ssh and ssh-keygen are started without the hub's settings: the login password, API token, MQTT
+        # password and ntfy token are in GPUWATCH_* variables and are none of their business
+        self.child_env = {k: v for k, v in os.environ.items() if not k.startswith("GPUWATCH_")}
+        self.trusted_proxies = parse_nets(os.environ.get("GPUWATCH_TRUSTED_PROXY", ""))
+        self.https_only = env_on("GPUWATCH_HTTPS_ONLY")     # sessions and sign-in only over HTTPS (a proxy in front)
+        self.hide_args = env_on("GPUWATCH_HIDE_ARGS")       # show programs without their arguments
+        self.install_codes, self.install_lock = [], threading.Lock()      # [(code, good until)]
+        self.proxy_hint = set()     # proxies already mentioned in the log
         self.key = os.path.join(sshdir, "id_ed25519")
         self.known_hosts = os.path.join(sshdir, "known_hosts")
         if not os.path.exists(self.key):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "gpuwatch-hub", "-f", self.key],
-                           check=True)
+                           check=True, env=self.child_env)
         with open(self.key + ".pub") as f:
             self.pubkey = f.read().strip()
         with open(os.path.abspath(__file__)) as f:
             self.script = f.read()
+        self.script_sha256 = hashlib.sha256(self.script.encode("utf-8")).hexdigest()
         self.hostname = args.name or "gpuwatch-hub"
         self.hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
@@ -2081,7 +2147,7 @@ class Hub:
         except ValueError:
             return False
         name = host if port == "22" else "[%s]:%s" % (host, port)
-        subprocess.run(["ssh-keygen", "-q", "-R", name, "-f", self.known_hosts],
+        subprocess.run(["ssh-keygen", "-q", "-R", name, "-f", self.known_hosts], env=self.child_env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         try:
             os.remove(self.known_hosts + ".old")
@@ -2090,13 +2156,34 @@ class Hub:
         r.restart()
         return True
 
+    def install_code(self):
+        """The code the Locked install command downloads the collector with. It is good for an hour and a new
+        one is made every half hour, so what ends up in a machine's shell history soon opens nothing. Kept in
+        memory only."""
+        now = time.time()
+        with self.install_lock:
+            self.install_codes = [(c, t) for c, t in self.install_codes if t > now]
+            if not self.install_codes or self.install_codes[-1][1] - now < 1800:
+                self.install_codes.append((secrets.token_urlsafe(18), now + 3600))
+            return self.install_codes[-1][0]
+
+    def install_code_ok(self, header):
+        if not header or not header.startswith("Bearer "):
+            return False
+        got, now = header[7:].strip().encode(), time.time()
+        with self.install_lock:
+            codes = [c for c, t in self.install_codes if t > now]
+        return any([hmac.compare_digest(got, c.encode()) for c in codes])
+
     def config(self):
         # keys are write-only: the page sees that a key is set, never the key itself
         pins = {t: [{"name": x["name"], "url": x["url"], "has_key": bool(x.get("key"))} for x in v]
                 for t, v in self.pins.items()}
         return {"mode": "hub", "hosts": self.hosts, "self": self.hostname, "version": VERSION,
                 "pubkey": self.pubkey, "ssh_user": self.ssh_user, "pins": pins,
-                "api_token": self.auth.api_token, "hub_ip": self.hub_ip,
+                "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
+                "install_code": self.install_code(), "two_step": bool(self.auth.totp_secret),
+                "https_only": self.https_only, "hide_args": self.hide_args,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
 
@@ -2333,13 +2420,6 @@ class Mqtt:
 
 # ----------------------------------------------------------------------------- alerts (ntfy)
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """The ntfy token only ever goes to the server that was configured."""
-
-    def redirect_request(self, *a, **kw):
-        return None
-
-
 class Alerts:
     """Sends a push notification through ntfy when a machine needs attention, and another when it is over.
 
@@ -2502,6 +2582,75 @@ class Alerts:
 # ----------------------------------------------------------------------------- authentication
 
 PBKDF2_ITERS = 600000       # OWASP guidance for PBKDF2-HMAC-SHA256
+EXAMPLE_PASSWORDS = ("choose-a-long-passphrase",)       # what .env.example ships with: public, so never a password
+SHORT_PASSWORD = 12
+
+
+def parse_nets(text):
+    """'192.168.1.5, 172.16.0.0/12' -> [ip_network, ...]; what can't be read is reported and left out."""
+    nets = []
+    for part in re.split(r"[\s,]+", text or ""):
+        if part:
+            try:
+                nets.append(ipaddress.ip_network(part, strict=False))
+            except ValueError:
+                sys.stderr.write("gpuwatch: GPUWATCH_TRUSTED_PROXY: %r is not an address or network\n" % part[:60])
+    return nets
+
+
+def in_nets(addr, nets):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip in n for n in nets)
+
+
+def client_ip(peer, forwarded, trusted):
+    """The address a sign-in try is counted against. The connection's own address, unless that is a reverse
+    proxy named in GPUWATCH_TRUSTED_PROXY: then the last address in its X-Forwarded-For that is not a trusted
+    proxy itself. The header is believed from nobody else, because anyone can send it."""
+    def is_proxy(addr):
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return None
+        return any(ip in n for n in trusted)
+    if not trusted or not is_proxy(peer):
+        return peer
+    for part in reversed([x.strip() for x in (forwarded or "").split(",") if x.strip()][-8:]):
+        known = is_proxy(part)
+        if known is None:
+            break                        # not an address: stop believing the header
+        if not known:
+            return str(ipaddress.ip_address(part))
+    return peer
+
+
+class Throttle:
+    """A token bucket per key: `burst` tries at once, then one more every `every` seconds."""
+
+    def __init__(self, burst, every, keep=2048):
+        self.burst, self.every, self.keep = float(burst), float(every), keep
+        self.lock = threading.Lock()
+        self.buckets = {}       # key -> (tokens left, time of that count)
+
+    def take(self, key, now=None):
+        """0 if this try is allowed (and counted), else the seconds until the next one is."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            if key not in self.buckets and len(self.buckets) >= self.keep:
+                # forget clients whose bucket has filled up again; if all are still being held back, so is a new one
+                self.buckets = {k: (n, t) for k, (n, t) in self.buckets.items() if n + (now - t) / self.every < self.burst}
+                if len(self.buckets) >= self.keep:
+                    return int(math.ceil(self.every))
+            tokens, t = self.buckets.get(key, (self.burst, now))
+            tokens = min(self.burst, tokens + max(0.0, now - t) / self.every)
+            if tokens < 1:
+                self.buckets[key] = (tokens, now)
+                return int(math.ceil((1 - tokens) * self.every))
+            self.buckets[key] = (tokens - 1, now)
+            return 0
 
 
 class Auth:
@@ -2512,8 +2661,11 @@ class Auth:
         self.path = os.path.join(data_dir, "auth.json")
         self.sessions_path = os.path.join(data_dir, "sessions.json")
         self.lock = threading.Lock()
-        self.fail_lock = threading.Lock()
-        self.fails = 0
+        # Sign-in tries are counted before the password is looked at, and refused at once when there are too
+        # many: per client (5, then one every 3 s) and for everyone together (10, then one a second). Guessing
+        # stays impractical, and a flood of tries can neither pile up waiting threads nor keep the CPU hashing.
+        self.per_client, self.everyone = Throttle(5, 3.0), Throttle(10, 1.0)
+        self.hashing = threading.BoundedSemaphore(2)
         cfg = {}
         try:
             with open(self.path) as f:
@@ -2530,6 +2682,16 @@ class Auth:
         except Exception:
             pass
         env_pw = os.environ.get("GPUWATCH_PASSWORD", "")
+        if env_pw in EXAMPLE_PASSWORDS:
+            sys.stderr.write("gpuwatch: GPUWATCH_PASSWORD is still the example from .env.example, which anyone can "
+                             "look up. It is ignored: choose your own passphrase.\n")
+            if cfg.get("pw") and self._verify(env_pw, cfg["pw"]):
+                cfg.pop("pw")                          # an earlier start accepted it: replaced by a generated one below
+                self.sessions = {}
+            env_pw = ""
+        elif env_pw and len(env_pw) < SHORT_PASSWORD:
+            sys.stderr.write("gpuwatch: GPUWATCH_PASSWORD has fewer than %d characters. A longer passphrase is "
+                             "much harder to guess.\n" % SHORT_PASSWORD)
         if env_pw:
             if not (cfg.get("pw") and self._verify(env_pw, cfg["pw"])):
                 if cfg.get("pw"):
@@ -2544,6 +2706,21 @@ class Auth:
             print("gpuwatch: generated login password (shown once):  %s" % pw, flush=True)
             print("set GPUWATCH_PASSWORD in the compose file to choose your own", flush=True)
             print("=" * 72, flush=True)
+        # optional second step: a time-based code from an authenticator app
+        self.totp_secret, self.totp_last = None, 0
+        raw = re.sub(r"[\s-]", "", os.environ.get("GPUWATCH_TOTP_SECRET", "")).upper()
+        if raw:
+            try:
+                self.totp_secret = base64.b32decode(raw + "=" * (-len(raw) % 8))
+                if len(self.totp_secret) < 10:
+                    raise ValueError("too short")
+            except Exception:
+                # not signing in at all is better than signing in without the second step that was asked for
+                raise SystemExit("gpuwatch: GPUWATCH_TOTP_SECRET is not a base32 secret of at least 16 characters (see the README)")
+        mark = hashlib.sha256(self.totp_secret).hexdigest() if self.totp_secret else ""
+        if cfg.get("totp", "") != mark:
+            self.sessions = {}                         # second step added, changed or removed: sign everyone out
+            cfg["totp"] = mark
         env_tok = os.environ.get("GPUWATCH_API_TOKEN", "")
         cfg["api_token"] = env_tok or cfg.get("api_token") or secrets.token_urlsafe(24)
         self.api_token = cfg["api_token"]
@@ -2592,14 +2769,33 @@ class Auth:
         except Exception:
             return False
 
-    def login(self, pw):
-        ok = bool(pw) and len(pw) <= 256 and self._verify(pw, self.pw)
-        if not ok:
-            with self.fail_lock:          # serialised slow-down: online guessing is impractical
-                self.fails += 1
-                time.sleep(1.0 if self.fails < 20 else 5.0)
+    def throttled(self, client):
+        """0 if this client may try a password now, else the seconds to wait. Every call that returns 0 counts as a try."""
+        return self.per_client.take(str(client)) or self.everyone.take("")
+
+    def code_ok(self, code, now=None):
+        """The authenticator code, if one is asked for: this 30-second step or the one either side of it, and no
+        step twice (a code seen over someone's shoulder can't be used again)."""
+        if not self.totp_secret:
+            return True
+        code = re.sub(r"\s", "", str(code or ""))
+        if not re.match(r"^\d{6}$", code):
+            return False
+        step = int((time.time() if now is None else now) // 30)
+        with self.lock:
+            for c in (step - 1, step, step + 1):
+                if c > self.totp_last and hmac.compare_digest(totp(self.totp_secret, c).encode(), code.encode()):
+                    self.totp_last = c
+                    return True
+        return False
+
+    def login(self, pw, code=""):
+        if not pw or len(pw) > 256:
             return None
-        self.fails = 0
+        with self.hashing:                # at most two password hashes at a time
+            ok = self._verify(pw, self.pw)
+        if not ok or not self.code_ok(code):
+            return None
         tok = secrets.token_urlsafe(32)
         with self.lock:
             if self._iters(self.pw) < PBKDF2_ITERS:       # hash made by an older version: upgrade it now
@@ -2640,8 +2836,18 @@ h1{font-size:16px;margin:0 0 16px;color:#3fdc5d}input{width:100%;box-sizing:bord
 border:1px solid #2c333b;border-radius:4px;padding:8px}button{margin-top:12px;width:100%;font:inherit;padding:8px;background:#1d9a2c;
 color:#000;border:0;border-radius:4px;cursor:pointer}.e{color:#ff5f56;margin-top:10px;font-size:12px}</style></head>
 <body><form method="post" action="/login"><h1>gpuwatch</h1>
-<input type="password" name="password" placeholder="password" autofocus autocomplete="current-password">
+<input type="password" name="password" placeholder="password" autofocus autocomplete="current-password">{{CODE}}
 <button type="submit">Sign in</button>{{ERR}}</form></body></html>"""
+CODE_FIELD = ('<input style="margin-top:8px" type="text" name="code" placeholder="6-digit code" inputmode="numeric" '
+              'maxlength="7" autocomplete="one-time-code">')
+NEEDS_HTTPS = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gpuwatch</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0c0e;
+color:#e4e4e4;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"><p style="max-width:420px;line-height:1.5">This address is not
+encrypted, so gpuwatch does not take sign-ins here. Use its https address.</p></body></html>"""
+
+
+def login_page(err="", code=False):
+    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").replace("{{CODE}}", CODE_FIELD if code else "").encode()
 
 
 # ----------------------------------------------------------------------------- Prometheus / Homepage
@@ -2809,7 +3015,10 @@ def summary_all(snaps):
 
 class Handler(BaseHTTPRequestHandler):
     hub = None
-    server_version = "gpuwatch/" + VERSION
+    server_version = "gpuwatch"     # no version numbers (ours or Python's) for someone who has not signed in
+
+    def version_string(self):
+        return self.server_version
     timeout = 20            # seconds a client may take to send its request: a slow one can't hold a thread
 
     def log_message(self, *a):
@@ -2861,6 +3070,16 @@ class Handler(BaseHTTPRequestHandler):
     def _https(self):
         return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
+    def _plain(self):
+        """True where GPUWATCH_HTTPS_ONLY forbids a session: the request did not come through HTTPS. With
+        GPUWATCH_TRUSTED_PROXY set, only that proxy is believed about it."""
+        a = self.hub
+        if not a.https_only:
+            return False
+        if a.trusted_proxies and not in_nets(self.client_address[0], a.trusted_proxies):
+            return True                      # not from the proxy: whatever its headers say
+        return not self._https()
+
     def _cookie(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
@@ -2869,7 +3088,7 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
-        return self.hub.auth.valid(self._cookie())
+        return not self._plain() and self.hub.auth.valid(self._cookie())
 
     def _same_origin(self):
         origin = self.headers.get("Origin")
@@ -2878,9 +3097,15 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
         return urllib.parse.urlsplit(origin).netloc == host
 
+    def _length(self, limit):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        return min(max(n, 0), limit)
+
     def _json_body(self, limit=65536):
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(min(max(n, 0), limit)) or b"{}")
+        body = json.loads(self.rfile.read(self._length(limit)) or b"{}")
         if not isinstance(body, dict):
             raise ValueError("expected a JSON object")
         return body
@@ -2895,11 +3120,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
         if path == "/login":
-            err = '<div class="e">Wrong password</div>' if "e=1" in self.path else ""
-            self._send(200, LOGIN_PAGE.replace("{{ERR}}", err).encode(), "text/html; charset=utf-8")
+            two = bool(a.auth.totp_secret)
+            if self._plain():
+                self._send(200, NEEDS_HTTPS.encode(), "text/html; charset=utf-8")
+            else:
+                self._send(200, login_page(("Wrong password or code" if two else "Wrong password") if "e=1" in self.path else "", two),
+                           "text/html; charset=utf-8")
             return
         # read-only machine endpoints: API token (Prometheus / Homepage) or a signed-in session
-        if path == "/metrics" or path.startswith("/api/summary"):
+        if path == "/collector.py":           # a signed-in browser, or the short-lived code in the Locked install command
+            if not (a.install_code_ok(self.headers.get("Authorization", "")) or self._authed()):
+                self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+                return
+        elif path == "/metrics" or path.startswith("/api/summary"):
             if not (a.auth.token_ok(self.headers.get("Authorization", "")) or self._authed()):
                 self._send(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
                 return
@@ -2925,6 +3158,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(*a.proxy(target, sub))
         elif path == "/metrics":
             self._send(200, prometheus(a.snapshots()), "text/plain; version=0.0.4")
+        elif path == "/collector.py":
+            self._send(200, a.script.encode("utf-8"), "text/x-python; charset=utf-8")
         elif path == "/api/summary":
             self._send(200, summary_all(a.snapshots()))
         elif path.startswith("/api/summary/"):
@@ -2941,17 +3176,30 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         a = self.hub
         if path == "/login":
-            n = min(max(int(self.headers.get("Content-Length") or 0), 0), 4096)
-            form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+            form = urllib.parse.parse_qs(self.rfile.read(self._length(4096)).decode("utf-8", "replace"))
             if not self._same_origin():
                 self._send(403, {"error": "bad origin"})
                 return
-            tok = a.auth.login((form.get("password") or [""])[0])
+            if self._plain():
+                self._send(403, NEEDS_HTTPS.encode(), "text/html; charset=utf-8")
+                return
+            peer, fwd = self.client_address[0], self.headers.get("X-Forwarded-For")
+            who = client_ip(peer, fwd, a.trusted_proxies)
+            if fwd and who == peer and peer not in a.proxy_hint and len(a.proxy_hint) < 4:
+                a.proxy_hint.add(peer)
+                sys.stderr.write("gpuwatch: sign-ins arrive through a proxy at %s, so all visitors share one sign-in limit. "
+                                 "If that is your reverse proxy, set GPUWATCH_TRUSTED_PROXY=%s to count each visitor.\n" % (peer, peer))
+            wait = a.auth.throttled(who)
+            if wait:
+                self._send(429, login_page("Too many sign-in attempts. Try again in %d seconds." % wait, bool(a.auth.totp_secret)),
+                           "text/html; charset=utf-8", {"Retry-After": str(wait)})
+                return
+            tok = a.auth.login((form.get("password") or [""])[0], (form.get("code") or [""])[0])
             if not tok:
                 self._send(303, b"", "text/plain", {"Location": "/login?e=1"})
                 return
             cookie = "gw_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s" % (
-                tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() else "")
+                tok, Auth.SESSION_DAYS * 86400, "; Secure" if self._https() or a.https_only else "")
             self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
             return
         if path == "/logout":
@@ -2994,20 +3242,80 @@ class Handler(BaseHTTPRequestHandler):
                 old = {x["url"]: x.get("key", "") for x in a.pins.get(norm_target(str(t)), [])}
                 for x in lst if isinstance(lst, list) else []:
                     if isinstance(x, dict) and not x.get("key"):
-                        x["key"] = old.get(x.get("url"), "")
+                        x["key"] = old.get(str(x.get("url", "")), "")
         a.save_hosts(hosts, pins)
         self._send(200, a.config())
+
+
+class Server(ThreadingHTTPServer):
+    """The web server, with a ceiling on the requests it works on at once (in all, and per client address).
+    One more than that is closed straight away instead of getting a thread, so a client that opens connections
+    and leaves them hanging can't use up the container's process limit, which the SSH sessions need too."""
+    daemon_threads = True
+    MAX, MAX_PER_CLIENT = 128, 48
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._busy, self._busy_total, self._busy_lock = {}, 0, threading.Lock()
+
+    def _done(self, ip):
+        with self._busy_lock:
+            self._busy_total -= 1
+            if self._busy.get(ip, 0) <= 1:
+                self._busy.pop(ip, None)
+            else:
+                self._busy[ip] -= 1
+
+    def process_request(self, request, client_address):
+        ip = client_address[0]
+        with self._busy_lock:
+            full = self._busy_total >= self.MAX or self._busy.get(ip, 0) >= self.MAX_PER_CLIENT
+            if not full:
+                self._busy_total += 1
+                self._busy[ip] = self._busy.get(ip, 0) + 1
+        if full:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._done(ip)                 # no thread was started for it
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._done(client_address[0])
+
+
+def pins_from(text):
+    """The pinned services in what the hub sent, read as data. Nothing in `text` is ever run."""
+    m = re.search(r"^PINS_JSON = (.+)$", text or "", re.M)
+    try:
+        pins = json.loads(ast.literal_eval(m.group(1).strip()))       # literal_eval only reads a quoted string
+    except Exception:
+        return []
+    return [p for p in pins if isinstance(p, dict)][:8] if isinstance(pins, list) else []
 
 
 def stream(args):
     """Remote side of hub mode: print one JSON snapshot per line until the pipe closes."""
     demo = args.demo or os.environ.get("GPUWATCH_DEMO")
-    source = Demo(demo) if demo else detect(args.interval)
     name = args.name or os.environ.get("GPUWATCH_NAME") or socket.gethostname().split(".")[0]
-    try:
-        pins = json.loads(PINS_JSON)
-    except ValueError:
-        pins = []
+    if args.installed:
+        # This copy lives on the machine. The hub still pipes its own copy in, as it does for machines without
+        # one; here that is read to the end for the pinned services only, so the hub's key can't bring code along.
+        try:
+            pins = pins_from(sys.stdin.read(8000000))
+        except Exception:
+            pins = []
+    else:
+        try:
+            pins = json.loads(PINS_JSON)
+        except ValueError:
+            pins = []
+    source = Demo(demo) if demo else detect(args.interval)
     services = None if demo else Services(pins)
     while True:
         t0 = time.time()
@@ -3015,7 +3323,7 @@ def stream(args):
             snap = source.collect()
         except Exception as e:
             snap = {"kind": "error", "error": str(e), "gpus": [], "procs": [], "host": {}}
-        snap.update(hostname=name, version=VERSION, interval=args.interval)
+        snap.update(hostname=name, version=VERSION, interval=args.interval, installed=bool(args.installed))
         if services:
             snap["services"] = services.snapshot()
             snap["discovery"] = services.diag()
@@ -3042,6 +3350,7 @@ def main():
     ap.add_argument("--state-dir", default="", help="where the hub keeps its SSH key, machine list and history")
     ap.add_argument("--ssh-user", default="", help="default SSH user (or GPUWATCH_SSH_USER)")
     ap.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--demo", choices=["nvidia4", "nvidia1", "apple", "applemax", "invoke", "nas", "spark"],
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -3053,9 +3362,9 @@ def main():
         ap.error("run with --hub (the web server). The unauthenticated agent mode of 1.x was removed in 2.0; "
                  "machines are collected over SSH instead, see the README.")
 
+    os.umask(0o077)             # whatever the hub or ssh writes (known_hosts, state files) is for this user only
     hub = Handler.hub = Hub(args)
-    srv = ThreadingHTTPServer((args.bind, args.port), Handler)
-    srv.daemon_threads = True
+    srv = Server((args.bind, args.port), Handler)
     print("gpuwatch %s (hub) on http://%s:%d" % (VERSION, args.bind, args.port), flush=True)
 
     def stop(*_):

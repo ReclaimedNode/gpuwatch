@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,6 +38,13 @@ class Redaction(unittest.TestCase):
             "app --db-password='two words'": "two words",
             "ffmpeg -i rtsp://admin:hunter2@10.0.0.5:554/live": "hunter2",
             "python app.py --db postgres://u:hunter2@h/db": "hunter2",
+            "curl -H Authorization: Basic dXNlcjpodW50ZXIy http://x": "dXNlcjpodW50ZXIy",
+            "curl -H Authorization: rawtoken123 http://x": "rawtoken123",
+            "curl -u admin:hunter2 http://x": "hunter2",
+            "curl --user=admin:hunter2 http://x": "hunter2",
+            "sshpass --pass hunter2 ssh box": "hunter2",
+            "sshpass -p hunter2 ssh box": "hunter2",
+            "gpg --passphrase hunter2 -d f": "hunter2",
         }
         for cmd, secret in cases.items():
             out = gw.redact(cmd)
@@ -48,6 +56,7 @@ class Redaction(unittest.TestCase):
                     "llama-server --api-key-file /run/key -m model.gguf",
                     "python -m x --tokenizer-mode auto --max-new-tokens=512",
                     "TOKENIZERS_PARALLELISM=false python t.py",
+                    "mysql -u root -h db", "app --user llm --passes 3",
                     "/usr/bin/python3 -m vllm.entrypoints.openai.api_server --model org/name"):
             self.assertEqual(gw.redact(cmd), cmd)
 
@@ -259,6 +268,36 @@ class Targets(unittest.TestCase):
         for bad in ("http://10.0.0.5:8000", "http://localhost.evil.com", "http://localhost@evil.com", "file:///etc/passwd",
                     "http://127.0.0.1:8000/?x=1", "http://127.0.0.1.evil.com:80"):
             self.assertFalse(gw.LOCAL_URL_RE.match(bad), bad)
+
+    def test_a_redirect_is_not_followed(self):
+        """A pinned service's API key must not travel to wherever a redirect points."""
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen.append((self.server.server_address[1], self.path, self.headers.get("Authorization")))
+                if self.path == "/go":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/stolen" % other.server_address[1])
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+        first, other = http.server.HTTPServer(("127.0.0.1", 0), H), http.server.HTTPServer(("127.0.0.1", 0), H)
+        for srv in (first, other):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            st, _ = gw.http_get("http://127.0.0.1:%d/go" % first.server_address[1], key="sk-pinned", timeout=5)
+            self.assertEqual(st, 302)
+            self.assertEqual(seen, [(first.server_address[1], "/go", "Bearer sk-pinned")])
+        finally:
+            for srv in (first, other):
+                srv.shutdown()
+                srv.server_close()
 
     def test_ssh_errors_are_explained(self):
         self.assertIn("not authorized", gw.friendly_ssh_error(["user@h: Permission denied (publickey)."], False))
@@ -518,6 +557,74 @@ class AuthStore(unittest.TestCase):
             self.assertTrue(b.login("correct horse"))
             self.assertEqual(b._iters(b.pw), gw.PBKDF2_ITERS)
             self.assertTrue(gw.Auth(self.dir).login("correct horse"))
+
+    def test_the_example_password_is_never_accepted(self):
+        with mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": gw.EXAMPLE_PASSWORDS[0]}), mock.patch("builtins.print") as out:
+            a = gw.Auth(self.dir)
+            self.assertIsNone(a.login(gw.EXAMPLE_PASSWORDS[0]))
+            generated = [c.args[0].split()[-1] for c in out.call_args_list if "generated login password" in c.args[0]]
+            self.assertTrue(a.login(generated[0]))
+        # also when an earlier version had already stored it
+        with open(os.path.join(self.dir, "auth.json"), "w") as f:
+            json.dump({"pw": gw.Auth._hash(gw.EXAMPLE_PASSWORDS[0]), "api_token": "tok"}, f)
+        with mock.patch.dict(os.environ, {"GPUWATCH_PASSWORD": gw.EXAMPLE_PASSWORDS[0]}), mock.patch("builtins.print"):
+            self.assertIsNone(gw.Auth(self.dir).login(gw.EXAMPLE_PASSWORDS[0]))
+
+    def test_sign_in_tries_are_limited(self):
+        t = gw.Throttle(3, 2.0, keep=2)
+        self.assertEqual([t.take("a", now=100.0) for _ in range(4)], [0, 0, 0, 2])
+        self.assertEqual(t.take("b", now=100.0), 0)              # another client has its own count
+        self.assertGreater(t.take("c", now=100.0), 0)            # the table is full of clients still being counted
+        self.assertEqual(t.take("a", now=101.0), 1)
+        self.assertEqual(t.take("a", now=102.0), 0)              # one more every 2 seconds
+        self.assertEqual(t.take("c", now=500.0), 0)              # idle clients are forgotten
+        self.assertLessEqual(len(t.buckets), 2)
+        a = gw.Auth(self.dir)
+        self.assertEqual([bool(a.throttled("10.0.0.9")) for _ in range(6)], [False] * 5 + [True])
+        self.assertFalse(a.throttled("10.0.0.10"))
+        for i in range(20):                                      # many addresses share the limit for everyone
+            a.throttled("10.1.0.%d" % i)
+        self.assertTrue(a.throttled("10.2.0.1"))
+
+    def test_the_visitor_behind_a_trusted_proxy(self):
+        nets = gw.parse_nets("192.168.1.5, 172.16.0.0/12 nonsense")
+        self.assertEqual(len(nets), 2)
+        ip = gw.client_ip
+        self.assertEqual(ip("192.168.1.5", "10.0.0.7", nets), "10.0.0.7")
+        self.assertEqual(ip("172.20.0.1", "6.6.6.6, 10.0.0.7, 192.168.1.5", nets), "10.0.0.7")     # the last one that is no proxy
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", nets), "10.0.0.9")            # not a proxy: its header is not believed
+        self.assertEqual(ip("10.0.0.9", "1.2.3.4", []), "10.0.0.9")
+        self.assertEqual(ip("192.168.1.5", None, nets), "192.168.1.5")
+        self.assertEqual(ip("192.168.1.5", "10.0.0.7, garbage", nets), "192.168.1.5")
+        self.assertEqual(ip("192.168.1.5", "192.168.1.5", nets), "192.168.1.5")
+
+    def test_authenticator_code(self):
+        self.assertEqual(gw.totp(b"12345678901234567890", 59 // 30), "287082")         # RFC 6238 test vector
+        secret = "JBSW Y3DP-EHPK 3PXP jbswy3dp"
+        tok = gw.Auth(self.dir).login("correct horse")
+        with mock.patch.dict(os.environ, {"GPUWATCH_TOTP_SECRET": secret}):
+            a = gw.Auth(self.dir)
+            self.assertFalse(a.valid(tok))                         # turning it on signs everyone out
+            now = time.time()
+            good = gw.totp(a.totp_secret, int(now // 30))
+            for bad in ("", "abcdef", "12345", str((int(good) + 1) % 1000000).zfill(6)):
+                self.assertIsNone(a.login("correct horse", bad), bad)
+            self.assertIsNone(a.login("wrong", good))
+            self.assertTrue(a.login("correct horse", good[:3] + " " + good[3:]))
+            self.assertIsNone(a.login("correct horse", good))      # a code works once
+            self.assertTrue(a.code_ok(gw.totp(a.totp_secret, int(now // 30) + 1), now))      # a clock a step off
+            self.assertFalse(a.code_ok(gw.totp(a.totp_secret, int(now // 30) + 3), now))
+            self.assertTrue(gw.Auth(self.dir).totp_secret)         # same secret: nobody is signed out again
+        for bad in ("not base32!", "ABCD"):
+            with mock.patch.dict(os.environ, {"GPUWATCH_TOTP_SECRET": bad}):
+                self.assertRaises(SystemExit, gw.Auth, self.dir)   # asked for and unusable: don't start without it
+
+    def test_programs_without_arguments(self):
+        for cmd, want in (("/usr/bin/python3 -m vllm.entrypoints.openai.api_server --api-key sk-x", "python3 -m vllm.entrypoints.openai.api_server"),
+                          ("/opt/venv/bin/python /srv/app/serve.py --weird-secret-flag hunter2", "python serve.py"),
+                          ("/usr/lib/ffmpeg/bin/ffmpeg -i rtsp://admin:pw@10.0.0.5/live", "ffmpeg"),
+                          ("VLLM::EngineCore", "VLLM::EngineCore"), ("", ""), (None, "")):
+            self.assertEqual(gw.program_only(cmd), want)
 
     def test_api_token(self):
         a = gw.Auth(self.dir)
@@ -1041,6 +1148,7 @@ class HubHttp(unittest.TestCase):
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.cookie = cls.login("ci passphrase")
+        cls.hub.auth.per_client, cls.hub.auth.everyone = gw.Throttle(1000, 0.01), gw.Throttle(1000, 0.01)   # the limits have their own tests
         deadline = time.time() + 5
         while time.time() < deadline and any(s is None for _, s, _ in cls.hub.snapshots()):
             time.sleep(0.1)
@@ -1114,6 +1222,87 @@ class HubHttp(unittest.TestCase):
         self.assertNotIn(gw.VERSION.encode(), self.req("GET", "/login")[2])    # not shown before signing in
         self.assertNotIn("'unsafe-inline'; style", h["Content-Security-Policy"].split("script-src")[1].split(";")[0])
 
+    def test_nothing_about_versions_before_signing_in(self):
+        st, h, _ = self.req("GET", "/healthz")
+        self.assertEqual(h["Server"].strip(), "gpuwatch")
+
+    def test_too_many_sign_in_tries_are_refused(self):
+        with mock.patch.object(self.hub.auth, "per_client", gw.Throttle(1, 60.0)):
+            self.assertIsNone(self.login("wrong"))
+            st, h, body = self.req("POST", "/login", "password=ci+passphrase", {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(st, 429)                             # even the right password has to wait
+            self.assertNotIn("Set-Cookie", h)
+            self.assertGreater(int(h["Retry-After"]), 0)
+            self.assertIn(b"Too many sign-in attempts", body)
+        self.assertTrue(self.login("ci passphrase"))
+        st, _, _ = self.req("POST", "/login", "password=x", {"Content-Type": "application/x-www-form-urlencoded", "Content-Length": "abc"})
+        self.assertIn(st, (303, 400))                             # a nonsense length is not a crash
+
+    def test_sign_in_tries_are_counted_per_visitor_behind_a_trusted_proxy(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        try_ = lambda fwd: self.req("POST", "/login", "password=wrong", dict(form, **{"X-Forwarded-For": fwd}))[0]
+        with mock.patch.object(self.hub.auth, "per_client", gw.Throttle(1, 60.0)), \
+                mock.patch.object(self.hub.auth, "everyone", gw.Throttle(50, 1.0)):
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("127.0.0.1")):
+                self.assertEqual([try_("10.0.0.1"), try_("10.0.0.1"), try_("10.0.0.2")], [303, 429, 303])
+            self.assertEqual(try_("10.0.0.3"), 303)               # no trusted proxy: counted as 127.0.0.1 ...
+            self.assertEqual(try_("10.0.0.4"), 429)               # ... whatever the header claims
+
+    def test_the_collector_can_be_downloaded_for_a_locked_install(self):
+        self.assertEqual(self.req("GET", "/collector.py")[0], 401)
+        self.assertEqual(self.req("GET", "/collector.py", headers={"Authorization": "Bearer apitoken"})[0], 401)
+        code = self.get("/config")[1]["install_code"]
+        self.assertEqual(self.get("/config")[1]["install_code"], code)        # the same one until it is half an hour old
+        st, _, body = self.req("GET", "/collector.py", headers={"Authorization": "Bearer " + code})
+        self.assertEqual(st, 200)
+        with mock.patch("time.time", return_value=time.time() + 1900):
+            newer = self.hub.install_code()
+            self.assertNotEqual(newer, code)
+            self.assertTrue(self.hub.install_code_ok("Bearer " + code))     # the older one works until its hour is up
+        with mock.patch("time.time", return_value=time.time() + 3700):
+            self.assertFalse(self.hub.install_code_ok("Bearer " + code))
+            self.assertTrue(self.hub.install_code_ok("Bearer " + newer))
+        with open(gw.__file__, "rb") as f:
+            self.assertEqual(body, f.read())
+        import hashlib
+        self.assertEqual(self.get("/config")[1]["collector_sha256"], hashlib.sha256(body).hexdigest())
+
+    def test_https_only_takes_no_session_over_plain_http(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        with mock.patch.object(self.hub, "https_only", True):
+            self.assertEqual(self.get("/config")[0], 401)
+            self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 200)
+            st, h, body = self.req("POST", "/login", "password=ci+passphrase", form)
+            self.assertEqual(st, 403)
+            self.assertNotIn("Set-Cookie", h)
+            self.assertIn(b"not\nencrypted", body)
+            self.assertNotIn(b"<form", self.req("GET", "/login")[2])
+            st, h, _ = self.req("POST", "/login", "password=ci+passphrase", dict(form, **{"X-Forwarded-Proto": "https"}))
+            self.assertIn("Secure", h["Set-Cookie"])
+            self.assertEqual(self.req("GET", "/metrics", headers={"Authorization": "Bearer apitoken"})[0], 200)   # the token still works
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("10.9.9.9")):
+                self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 401)   # only the proxy is believed
+            with mock.patch.object(self.hub, "trusted_proxies", gw.parse_nets("127.0.0.1")):
+                self.assertEqual(self.get("/config", **{"X-Forwarded-Proto": "https"})[0], 200)
+        self.assertEqual(self.get("/config")[0], 200)
+
+    def test_arguments_can_be_hidden(self):
+        with mock.patch.object(self.hub, "hide_args", True):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                cmds = [p["command"] for p in self.get("/proxy/10.0.0.10/stats")[1]["procs"]]
+                if not any("rtsp" in c for c in cmds):
+                    break
+                time.sleep(0.1)
+            self.assertIn("ffmpeg", cmds)
+            self.assertIn("Plex Transcoder", cmds)
+            self.assertFalse([c for c in cmds if "rtsp" in c])
+
+    def test_child_processes_do_not_get_the_secrets(self):
+        self.assertIn("GPUWATCH_PASSWORD", os.environ)
+        self.assertFalse([k for k in self.hub.child_env if k.startswith("GPUWATCH_")])
+        self.assertIn("PATH", self.hub.child_env)
+
     def test_api_token_is_read_only(self):
         tok = {"Authorization": "Bearer apitoken"}
         self.assertEqual(self.req("GET", "/metrics", headers=tok)[0], 200)
@@ -1171,6 +1360,9 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(self.get("/proxy/10.0.0.32/stats")[0], 200)
 
     def test_history_is_written_and_read_back(self):
+        deadline = time.time() + 5                    # energy needs two samples
+        while time.time() < deadline and not self.hub.remotes["10.0.0.30"].energy_wh >= 0.001:
+            time.sleep(0.05)
         self.hub.save_state()
         with open(self.hub.history_path) as f:
             saved = json.load(f)["machines"]
@@ -1179,6 +1371,87 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(os.stat(self.hub.history_path).st_mode & 0o777, 0o600)
         # what a restarted hub loads is what was saved
         self.assertEqual(gw.LongHist(saved["10.0.0.30"]["long"]).dump(), saved["10.0.0.30"]["long"])
+
+
+class InstalledCollector(unittest.TestCase):
+    """Locked machines: the collector is a file on the machine, and what the hub pipes in is data."""
+
+    def test_pins_are_read_from_what_the_hub_sends(self):
+        pins = [{"name": "oMLX", "url": "http://localhost:8000", "key": "sk-x"}]
+        with open(gw.__file__) as f:
+            sent = f.read().replace('PINS_JSON = "[]"', "PINS_JSON = %r" % json.dumps(pins), 1)      # as Remote._run does
+        self.assertEqual(gw.pins_from(sent), pins)
+        with open(gw.__file__) as f:
+            self.assertEqual(gw.pins_from(f.read()), [])
+        for bad in ("", "PINS_JSON = __import__('os').system('id')", "PINS_JSON = '{\"a\": 1}'", "PINS_JSON = '[1, \"x\"]'", "PINS_JSON = 5"):
+            self.assertEqual(gw.pins_from(bad), [], bad)
+
+    def test_code_sent_by_the_hub_is_not_run(self):
+        d = tempfile.mkdtemp()
+        marker = os.path.join(d, "ran")
+        evil = "open(%r, 'w').close()\nPINS_JSON = '[]'\n" % marker
+        try:
+            for args, runs in ((["-"], True), ([gw.__file__, "--stream", "--installed", "--demo", "nvidia1", "--interval", "0.1"], False)):
+                p = subprocess.Popen([sys.executable] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True)
+                p.stdin.write(evil)
+                p.stdin.close()
+                line = p.stdout.readline()
+                p.kill()
+                p.wait()
+                p.stdout.close()
+                self.assertEqual(os.path.exists(marker), runs, args)       # "python3 -" runs what it is sent; the installed copy doesn't
+                if not runs:
+                    self.assertTrue(json.loads(line)["installed"])
+                if os.path.exists(marker):
+                    os.remove(marker)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class ServerLimits(unittest.TestCase):
+    def test_one_client_cannot_take_every_thread(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        class Small(gw.Server):
+            MAX_PER_CLIENT = 2
+        srv = Small(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+
+        def get():
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", "/")
+                return c.getresponse().status
+            except (OSError, http.client.HTTPException):
+                return None
+            finally:
+                c.close()
+        hanging = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]      # connected, sending nothing
+        try:
+            deadline = time.time() + 5
+            while srv._busy_total < 2 and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(get())                 # the third one is closed without getting a thread
+            for s in hanging:
+                s.close()
+            while srv._busy_total and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(get(), 200)             # and the count goes back down
+            while srv._busy_total and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual((srv._busy_total, srv._busy), (0, {}))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
