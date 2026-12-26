@@ -6,6 +6,7 @@ For people with many machines. Nothing changes for a small fleet, and the collec
 
 ### Added
 - **Table view**: one row per machine with GPUs reporting, load, memory, hottest card, fan range, power and what needs attention. Columns sort, `problems only` hides the healthy machines, and a row opens the machine's detail window. It is the default above 20 machines.
+- **Ordering from the table, and pages of cards**: drag table rows into the order you want, or sort and press `Keep this order`; the cards follow it. Above 10 machines the card view is paged (20 per page unless you pick another size), with the controls at the bottom.
 - **Adding machines from a range**: `192.168.1.10-40`, with a user and port if needed.
 - **A missing GPU is noticed.** The hub remembers how many GPUs each machine has had; when fewer report, the card and table show `7 of 8` and an alert goes out after a minute (`GPUWATCH_ALERT_GPU_LOST=0` turns it off). After a day the lower count is taken as normal.
 - **A stopped fan is noticed**: fan at 0% on a card at 70°C or more, alerted after a minute (`GPUWATCH_ALERT_FAN=0` turns it off).

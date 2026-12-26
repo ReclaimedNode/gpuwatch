@@ -121,7 +121,16 @@
   .procs tr:nth-child(2) td{background:#108a9c;color:#fff}
   .procs td.t{color:var(--mag)}
   .empty{padding:40px 14px;color:var(--dim);white-space:pre-wrap}
-  body.tablemode #hosts, body.tablemode #expAll, body.tablemode #colAll{display:none}
+  body.tablemode #hosts, body.tablemode #expAll, body.tablemode #colAll, body.tablemode #pager{display:none}
+  #pager{display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;padding:4px 14px 28px;color:var(--dim);font-size:12px}
+  #pager[hidden]{display:none}
+  #pager button:disabled{opacity:.35;cursor:default}
+  #pager select{width:auto}
+  #pager .gap{width:18px}
+  #fleet .grip{color:#56606b;cursor:grab;padding-right:8px;font-size:14px} #fleet .grip:hover{color:var(--fg)}
+  #fleet tr.dragging td{opacity:.4}
+  #fleet tr.drop-before td{box-shadow:inset 0 2px 0 0 var(--cyan)} #fleet tr.drop-after td{box-shadow:inset 0 -2px 0 0 var(--cyan)}
+  #fleet .more button{margin-left:8px}
   #fleet{padding:8px 14px 24px;overflow-x:auto}
   #fleet table{border-collapse:collapse;width:100%;font-size:12px}
   #fleet th{text-align:right;color:var(--dim);font-weight:normal;font-size:11px;letter-spacing:.04em;padding:4px 10px;cursor:pointer;white-space:nowrap;border-bottom:1px solid #2a3139;user-select:none}
@@ -290,6 +299,7 @@
 <div id="totals" class="totals"></div>
 <div id="fleet" hidden></div>
 <div id="hosts"></div>
+<div id="pager" hidden></div>
 <div id="wins"></div>
 
 <script>
@@ -300,7 +310,8 @@
   const GiB = 1073741824, MiB = 1048576;
   const S = {
     hosts: [], pubkey: '', sshUser: '', interval: 1000,
-    data: {}, hist: {}, long: {}, seeded: {}, expanded: {}, el: {}, timer: null, tableMode: false, onlyProblems: false, sort: null
+    data: {}, hist: {}, long: {}, seeded: {}, expanded: {}, el: {}, timer: null, tableMode: false, onlyProblems: false, sort: null,
+    page: 0, perPage: 20
   };
 
   // ---------- storage (best effort) ----------
@@ -541,7 +552,7 @@
     }
     const keep = {};
     const frag = document.createDocumentFragment();
-    for (const h of S.hosts) {
+    for (const h of pageHosts()) {
       let e = S.el[h];
       if (!e) {
         const sec = document.createElement('section');
@@ -582,7 +593,26 @@
     root.innerHTML = '';
     root.appendChild(frag);
     S.el = keep;
-    for (const h of S.hosts) render(h);
+    for (const h of Object.keys(keep)) { if (S.expanded[h]) seed(h); render(h); }
+    renderPager();
+  }
+  // ---------- pages of cards: the order is the machine list's, which the table (or a card's handle) sets ----------
+  const PER_PAGE = [10, 20, 50, 100, 0];                                   // 0 = all on one page
+  function pages(){ return S.perPage ? Math.max(1, Math.ceil(S.hosts.length / S.perPage)) : 1; }
+  function pageHosts(){
+    S.page = Math.min(Math.max(0, S.page), pages() - 1);
+    return S.perPage ? S.hosts.slice(S.page * S.perPage, (S.page + 1) * S.perPage) : S.hosts;
+  }
+  function goPage(n){ S.page = n; build(); window.scrollTo(0, 0); }
+  function renderPager(){
+    const box = document.getElementById('pager'), n = pages();
+    box.hidden = S.hosts.length <= PER_PAGE[0];                           // a few machines: nothing to page through
+    if (box.hidden) return;
+    const from = S.perPage ? S.page * S.perPage + 1 : 1, to = S.perPage ? Math.min(S.hosts.length, from + S.perPage - 1) : S.hosts.length;
+    setHTML(box, `<button data-go="0"${S.page ? '' : ' disabled'} title="first page">«</button><button data-go="${S.page - 1}"${S.page ? '' : ' disabled'}>‹ Previous</button>` +
+      `<span>page</span><select id="pageSel">${Array.from({length: n}, (_, i) => `<option value="${i}"${i === S.page ? ' selected' : ''}>${i + 1}</option>`).join('')}</select><span>of ${n}</span>` +
+      `<button data-go="${S.page + 1}"${S.page < n - 1 ? '' : ' disabled'}>Next ›</button><button data-go="${n - 1}"${S.page < n - 1 ? '' : ' disabled'} title="last page">»</button>` +
+      `<span class="gap"></span><span>machines ${from}–${to} of ${S.hosts.length} ·</span><select id="perPage">${PER_PAGE.map(v => `<option value="${v}"${v === S.perPage ? ' selected' : ''}>${v || 'all'}</option>`).join('')}</select><span>per page</span>`);
   }
   function setExpanded(h, on){
     S.expanded[h] = on;
@@ -877,10 +907,19 @@
     r.power = p.length ? p.reduce((a, b) => a + b, 0) : null;
     return r;
   }
+  let rowDrag = null;                      // the machine being dragged in the table; the table is not redrawn meanwhile
+  const canDrag = () => !S.sort && !S.onlyProblems;
+  async function keepOrder(){              // make the sorted order the machines' order, for the cards too
+    const k = S.sort; if (!k) return;
+    const rows = S.hosts.map(rowOf);
+    rows.sort((a, b) => { const x = a[k[0]], y = b[k[0]]; if (x == null || y == null) return (x == null) - (y == null); return k[1] * (typeof x === 'string' ? x.localeCompare(y, undefined, {numeric: true}) : x - y); });
+    S.hosts = rows.map(r => r.h); S.sort = null; S.page = 0;
+    build(); renderTable(); await saveHosts();
+  }
   function renderTable(){
     const box = document.getElementById('fleet');
     box.hidden = !S.tableMode || !S.hosts.length;
-    if (box.hidden) return;
+    if (box.hidden || rowDrag) return;
     let rows = S.hosts.map(rowOf);
     const all = rows.length, bad = rows.filter(r => r.st > 0 && !r.waiting).length;
     if (S.onlyProblems) rows = rows.filter(r => r.probs.length);
@@ -899,12 +938,14 @@
       const gp = r.gpus == null ? num(null) : (r.expected && r.gpus < r.expected ? `<span class="r">${r.gpus} of ${r.expected}</span>` : String(r.gpus));
       const fan = r.fan == null ? num(null) : (r.fan === r.fanHi ? num(r.fan) : `${Math.round(r.fan)}–${Math.round(r.fanHi)}`);
       const notes = r.waiting ? '<span class="d">connecting…</span>' : r.probs.map(([c, t]) => `<span class="${c}">${esc(t)}</span>`).join('<span class="d"> · </span>');
-      return `<tr data-h="${esc(r.h)}"${r.on ? '' : ' class="off"'}><td><span class="dot${r.st === 2 ? ' r' : r.st === 1 ? ' y' : ''}"></span></td>` +
+      return `<tr data-h="${esc(r.h)}"${r.on ? '' : ' class="off"'}><td>${canDrag() ? '<span class="grip" draggable="true" title="drag to reorder">⠿</span>' : ''}<span class="dot${r.st === 2 ? ' r' : r.st === 1 ? ' y' : ''}"></span></td>` +
         `<td><b>${esc(r.name)}</b>${r.name !== r.h ? ` <span class="d">${esc(r.h)}</span>` : ''}</td><td>${gp}</td><td>${num(r.util, '%')}</td><td>${num(r.mem, '%')}</td>` +
         `<td>${temp}</td><td>${fan}</td><td>${num(r.power, ' W')}</td><td>${notes}</td></tr>`;
     }).join('');
     setHTML(box, `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>` +
-      `<div class="more">${S.onlyProblems ? `${rows.length} of ${all} machines need attention` : `${all} machines, ${bad} need${bad === 1 ? 's' : ''} attention`} · click a row for its details, a column to sort</div>`);
+      `<div class="more">${S.onlyProblems ? `${rows.length} of ${all} machines need attention` : `${all} machines, ${bad} need${bad === 1 ? 's' : ''} attention`} · click a row for its details, a column to sort · ` +
+      (S.sort ? `the cards keep their own order<button id="keepOrder" title="make this the machines' order, in the cards too">Keep this order</button>`
+              : S.onlyProblems ? 'the cards follow the full list\'s order' : 'drag ⠿ to put the machines in your order: the cards follow it') + `</div>`);
   }
   function setTableMode(on){
     S.tableMode = on;
@@ -1184,7 +1225,7 @@
     } catch(e) {}
   }
   // graphs are only drawn for an expanded card or an open window, so only those machines' histories are fetched
-  const shown = h => !!(S.expanded[h] && !S.tableMode) || !!W.open[h];
+  const shown = h => !!(S.expanded[h] && !S.tableMode && S.el[h]) || !!W.open[h];
   function seed(h){ if (S.seeded[h] || !(S.data[h] && S.data[h].ok)) return; S.seeded[h] = true; seedHistory(h); if (LONG()) fetchLong(h); }
   function refreshLong(){ if (LONG()) for (const h of S.hosts) if (shown(h)) fetchLong(h); }
   // forgetting a pinned host key asks via a second click, like removing a machine
@@ -1505,8 +1546,36 @@
     document.getElementById('win').onchange = ev => { WINDOW = +ev.target.value; store.set('window', WINDOW); for (const h of S.hosts) { render(h); drawWin(h); } refreshLong(); };
     setInterval(refreshLong, 60000);
     document.body.classList.toggle('compact', compact);
-    document.getElementById('fleet').addEventListener('click', ev => {
+    const fleetBox = document.getElementById('fleet');
+    const unmark = () => fleetBox.querySelectorAll('.drop-before,.drop-after,.dragging').forEach(x => x.classList.remove('drop-before', 'drop-after', 'dragging'));
+    fleetBox.addEventListener('dragstart', ev => {
+      const g = ev.target.closest && ev.target.closest('.grip'), tr = g && g.closest('tr[data-h]');
+      if (!tr) return;
+      rowDrag = tr.dataset.h; tr.classList.add('dragging');
+      try { ev.dataTransfer.setData('text/plain', rowDrag); ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setDragImage(tr, 20, 12); } catch(e) {}
+    });
+    fleetBox.addEventListener('dragover', ev => {
+      const tr = ev.target.closest('tr[data-h]');
+      if (!rowDrag || !tr || tr.dataset.h === rowDrag) return;
+      ev.preventDefault();
+      const r = tr.getBoundingClientRect(), after = ev.clientY > r.top + r.height / 2;
+      fleetBox.querySelectorAll('.drop-before,.drop-after').forEach(x => x !== tr && x.classList.remove('drop-before', 'drop-after'));
+      tr.classList.toggle('drop-after', after); tr.classList.toggle('drop-before', !after);
+    });
+    fleetBox.addEventListener('dragend', () => { rowDrag = null; unmark(); renderTable(); });
+    fleetBox.addEventListener('drop', async ev => {
+      const tr = ev.target.closest('tr[data-h]'), moved = rowDrag;
+      if (!moved || !tr || tr.dataset.h === moved) return;
+      ev.preventDefault();
+      const after = tr.classList.contains('drop-after'), list = S.hosts.filter(x => x !== moved);
+      list.splice(list.indexOf(tr.dataset.h) + (after ? 1 : 0), 0, moved);
+      S.hosts = list; rowDrag = null;
+      build(); renderTable(); await saveHosts();
+    });
+    fleetBox.addEventListener('click', ev => {
       const th = ev.target.closest('th[data-k]'), tr = ev.target.closest('tr[data-h]');
+      if (ev.target.id === 'keepOrder') { keepOrder(); return; }
+      if (ev.target.closest('.grip')) return;
       if (th) {                        // first click: highest first (worst first for the status and notes), then reversed, then off
         const k = th.dataset.k, cur = S.sort && S.sort[0] === k ? S.sort[1] : 0, first = k === 'name' ? 1 : -1;
         S.sort = cur === 0 ? [k, first] : cur === first ? [k, -first] : null;
@@ -1520,6 +1589,7 @@
     tm.checked = pref == null ? S.hosts.length > 20 : !!pref;
     tm.onchange = () => { store.set('table', tm.checked); setTableMode(tm.checked); };
     op.onchange = () => { S.onlyProblems = op.checked; renderTable(); };
+    S.perPage = PER_PAGE.includes(store.get('perPage', 20)) ? store.get('perPage', 20) : 20;
     setTableMode(tm.checked);
     build();
     restart();
@@ -1535,8 +1605,14 @@
       for (const h of S.hosts) render(h);
     };
     window.addEventListener('resize', () => { for (const h of S.hosts) { render(h); drawWin(h); } });
-    document.getElementById('expAll').onclick = () => S.hosts.forEach(h => setExpanded(h, true));
+    document.getElementById('expAll').onclick = () => pageHosts().forEach(h => setExpanded(h, true));      // the page in view
     document.getElementById('colAll').onclick = () => S.hosts.forEach(h => setExpanded(h, false));
+    const pager = document.getElementById('pager');
+    pager.addEventListener('click', ev => { const b = ev.target.closest('button[data-go]'); if (b && !b.disabled) goPage(+b.dataset.go); });
+    pager.addEventListener('change', ev => {
+      if (ev.target.id === 'pageSel') goPage(+ev.target.value);
+      else if (ev.target.id === 'perPage') { const first = S.page * S.perPage; S.perPage = +ev.target.value; store.set('perPage', S.perPage); goPage(S.perPage ? Math.floor(first / S.perPage) : 0); }
+    });
     for (const [id, k] of [['lockMode', 'locked'], ['hubLocal', 'hubLocal'], ['dedMode', 'dedicated']]) {
       const box = document.getElementById(id);
       box.checked = !!store.get(k, false);

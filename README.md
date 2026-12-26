@@ -178,6 +178,7 @@ Messages contain the machine's name and the reading, nothing else. gpuwatch can'
 gpuwatch was built for a handful of machines, and it also copes with a room full of rigs:
 
 - **Table view** (the `table` box in the top bar, on by default above 20 machines): one row per machine, click a column to sort, tick `problems only` to see just the machines that need a look.
+- **Your own order, and pages of cards:** in the table, drag a row by its ⠿ to where you want it, or sort by a column and press **Keep this order**. The cards follow that order, and with more than 10 machines the card view gets page controls at the bottom (10, 20, 50, 100 or all per page). The order is saved on the hub, so every browser sees it.
 - **Adding many machines at once:** in **Manage machines**, type a range such as `192.168.1.10-40` or `miner@192.168.1.10-40:22`. Several ranges and addresses can go in one line, separated by spaces.
 - **A missing GPU:** the hub remembers the most GPUs each machine has reported. When fewer report, the card and the table say `7 of 8`, and an alert goes out after a minute. If it stays that way for a day, the lower number becomes the machine's normal.
 - **A stopped fan:** a card at 70°C or more with its fan at 0% is marked, and alerted on after a minute. Cards whose fans rest while cool are left alone.
