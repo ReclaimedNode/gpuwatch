@@ -9,8 +9,9 @@ RUN apk upgrade --no-cache \
 
 WORKDIR /app
 COPY gpuwatch.py dashboard.html /app/
+COPY scripts/gpuwatch-account.sh /app/scripts/gpuwatch-account.sh
 COPY docker/entrypoint.sh /entrypoint.sh
-RUN chmod 0644 /app/gpuwatch.py /app/dashboard.html && chmod 0755 /entrypoint.sh
+RUN chmod 0644 /app/gpuwatch.py /app/dashboard.html /app/scripts/gpuwatch-account.sh && chmod 0755 /entrypoint.sh
 
 ENV GPUWATCH_DATA=/data \
     HOME=/data \

@@ -626,6 +626,18 @@ class AuthStore(unittest.TestCase):
                           ("VLLM::EngineCore", "VLLM::EngineCore"), ("", ""), (None, "")):
             self.assertEqual(gw.program_only(cmd), want)
 
+    def test_session_lifetime_can_be_set(self):
+        self.assertEqual(gw.Auth(self.dir).session_days, 30)
+        for raw, want in (("7", 7), ("0.5", 0.5), ("0", 1 / 24.0), ("9999", 365), ("soon", 30)):
+            with mock.patch.dict(os.environ, {"GPUWATCH_SESSION_DAYS": raw}):
+                a = gw.Auth(self.dir)
+                self.assertAlmostEqual(a.session_days, want)
+        with mock.patch.dict(os.environ, {"GPUWATCH_SESSION_DAYS": "2"}):
+            a = gw.Auth(self.dir)
+            tok = a.login("correct horse")
+            left = a.sessions[a._sid(tok)] - time.time()
+            self.assertTrue(2 * 86400 - 5 < left <= 2 * 86400)
+
     def test_api_token(self):
         a = gw.Auth(self.dir)
         self.assertTrue(a.token_ok("Bearer " + a.api_token))
@@ -1266,6 +1278,79 @@ class HubHttp(unittest.TestCase):
             self.assertEqual(body, f.read())
         import hashlib
         self.assertEqual(self.get("/config")[1]["collector_sha256"], hashlib.sha256(body).hexdigest())
+
+    def test_the_account_script_is_handed_out_filled_in(self):
+        cfg = self.get("/config")[1]
+        self.assertEqual(self.req("GET", "/setup.sh")[0], 401)
+        self.assertEqual(self.req("GET", "/setup.sh", headers={"Authorization": "Bearer apitoken"})[0], 401)
+        st, _, body = self.req("GET", "/setup.sh", headers={"Authorization": "Bearer " + cfg["install_code"]})
+        self.assertEqual(st, 200)
+        import hashlib
+        self.assertEqual(hashlib.sha256(body).hexdigest(), cfg["setup_sha256"])
+        text = body.decode()
+        self.assertNotIn("__", text.replace("__file__", ""))                  # every placeholder was filled in
+        self.assertIn(cfg["pubkey"], text)
+        self.assertIn(cfg["collector_sha256"], text)
+        self.assertIn('ACCOUNT="${GPUW_ACCOUNT:-%s}"' % cfg["ssh_user"], text)
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+            f.write(text)
+        try:
+            self.assertEqual(subprocess.run(["bash", "-n", f.name]).returncode, 0)
+            r = subprocess.run(["bash", f.name, "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            if os.geteuid() != 0:
+                self.assertIn("run it with sudo", r.stderr)                   # and it does nothing without it
+        finally:
+            os.remove(f.name)
+
+    def test_security_events_are_logged_and_sent(self):
+        got = []
+
+        class Phone:
+            server = "x"
+
+            def notify(self, title, message, priority=3, tags=()):
+                got.append((title, message, priority))
+
+            def status(self):
+                return {}
+        hosts = self.get("/config")[1]["hosts"]
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        with mock.patch.object(self.hub, "alerts", Phone()), mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+            self.req("POST", "/login", "password=ci+passphrase", form)
+            self.post("/config", {"hosts": hosts + ["10.0.0.99"]})
+            self.post("/config", {"hosts": hosts})
+            self.post("/config", {"hosts": hosts})                            # nothing changed: nothing said
+            self.post("/hostkey", {"target": hosts[0]})
+            with mock.patch.object(self.hub.auth, "per_client", gw.Throttle(1, 60.0)), mock.patch.object(self.hub, "last_flood_alert", 0.0):
+                for _ in range(3):
+                    self.req("POST", "/login", "password=wrong", form)
+            titles = [t for t, _, _ in got]
+            self.assertEqual(titles, ["gpuwatch: new sign-in", "gpuwatch: machine list changed", "gpuwatch: machine list changed",
+                                      "gpuwatch: new host key trusted", "gpuwatch: too many sign-in attempts"])
+            self.assertIn("added 10.0.0.99", got[1][1])
+            self.assertIn("removed 10.0.0.99", got[2][1])
+            self.assertNotIn("ci passphrase", " ".join(m for _, m, _ in got))
+            got.clear()
+            with mock.patch.object(self.hub, "security_alerts", False):
+                self.req("POST", "/login", "password=ci+passphrase", form)
+            self.assertEqual(got, [])                                         # GPUWATCH_ALERT_SECURITY=0: log only
+
+    def test_sign_out_everywhere(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        a = self.login("ci passphrase")
+        b = self.login("ci passphrase")
+        ok = lambda c: self.req("GET", "/config", headers={"Cookie": c})[0]
+        self.assertEqual((ok(a), ok(b)), (200, 200))
+        h = {"Cookie": a, "Content-Type": "application/json"}
+        self.assertEqual(self.req("POST", "/logout-all", "{}", h)[0], 403)                     # needs the header, like every change
+        try:
+            st, hdr, _ = self.req("POST", "/logout-all", "{}", dict(h, **{"X-Gpuwatch": "1"}))
+            self.assertEqual(st, 200)
+            self.assertIn("Max-Age=0", hdr["Set-Cookie"])
+            self.assertEqual((ok(a), ok(b), ok(self.cookie)), (401, 401, 401))
+        finally:
+            type(self).cookie = self.login("ci passphrase")                   # the other tests share one sign-in
+        self.assertEqual(ok(self.cookie), 200)
 
     def test_https_only_takes_no_session_over_plain_http(self):
         form = {"Content-Type": "application/x-www-form-urlencoded"}

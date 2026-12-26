@@ -245,6 +245,7 @@
   <div><span class="c">Hub public key</span> <span class="d">— authorize it on each machine for the SSH user the hub logs in as</span></div>
   <pre id="pubkey"></pre>
   <div class="row"><label><input type="checkbox" id="lockMode"> <span class="c">Locked</span> <span class="d">— keep the collector on the machine, so the hub's key can only start it and can't send code. Run the command again after a gpuwatch update.</span></label></div>
+  <div class="row" id="dedRow" hidden><label><input type="checkbox" id="dedMode"> <span class="c">Dedicated account</span> <span class="d">— also create the account <b id="dedUser"></b> on the machine for the hub alone (no admin rights, no password), locked. Needs sudo there.</span></label></div>
   <div class="row"><label><input type="checkbox" id="hubLocal"> <span class="d">this machine is the one the hub runs on (Docker connects from 172.16.0.0/12)</span></label></div>
   <div class="d" id="authHelp"></div>
   <pre id="authCmd"></pre>
@@ -254,6 +255,7 @@
   <div><span class="c">API token</span> <span class="d">— for Prometheus (/metrics) and the Homepage widget (/api/summary), sent as "Authorization: Bearer &lt;token&gt;"</span></div>
   <pre id="apiTok"></pre>
   <div class="row"><button id="copyTok">Copy token</button></div>
+  <div class="row"><span class="c">Sessions</span> <span class="d" id="sessInfo"></span> <button id="logoutAll">Sign out everywhere</button></div>
   <div id="mqttBox" hidden><span class="c">Home Assistant (MQTT)</span> <span id="mqttSt" class="d"></span></div>
   <div id="ntfyBox" class="row" style="margin-top:8px"><span class="c">Alerts (ntfy)</span> <span id="ntfySt" class="d"></span> <button id="ntfyTest" hidden>Send a test</button></div>
   </div>
@@ -332,7 +334,7 @@
     j = (j && typeof j === 'object') ? j : {};
     const h = j.host || {};
     const o = {kind: strOr(j.kind, 20), hostname: strOr(j.hostname, 80), error: strOr(j.error, 300), power_metrics: !!j.power_metrics,
-               version: strOr(j.version, 20), installed: !!j.installed,
+               version: strOr(j.version, 20), installed: !!j.installed, rev: intOr(j.rev, 1),
                energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
                host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total),
                       swap_used: numOr(h.swap_used), swap_total: numOr(h.swap_total), stall: numOr(h.mem_stall),
@@ -420,7 +422,19 @@
   // The line for authorized_keys. Either way the key only works from the hub's address and can't forward ports or
   // open a terminal. Unlocked, it starts python3 with the collector the hub sends; locked, the copy on the machine.
   function showKeyCmd(){
-    const locked = document.getElementById('lockMode').checked, local = document.getElementById('hubLocal').checked;
+    const ded = !!S.setupSha && document.getElementById('dedMode').checked;
+    const lockBox = document.getElementById('lockMode');
+    lockBox.disabled = ded; if (ded) lockBox.checked = true;          // a dedicated account is always locked
+    const locked = lockBox.checked, local = document.getElementById('hubLocal').checked;
+    if (ded) {
+      // the hub hands out the account script with its key, address and checksum filled in; the script is checked
+      // against the hub's checksum before it runs with sudo
+      const f = '/tmp/gpuwatch-account.sh', auth = `-H "Authorization: Bearer ${S.installCode}"`;
+      document.getElementById('authCmd').textContent =
+        `curl -fsS ${auth} ${location.origin}/setup.sh -o ${f} && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ${f} ${S.setupSha} && sudo bash ${f} install --origin ${location.origin} --code ${S.installCode}${local ? ' --same-host' : ''}`;
+      document.getElementById('authHelp').textContent = `Run on each machine, from an account that may use sudo. It creates the account ${S.sshUser} (if it is not there yet), installs the collector in its home and authorizes the hub's key to start that collector and nothing else. The download code in the command stops working within the hour. Afterwards, "sudo bash ${f} cleanup" takes the hub's key away from any other account on that machine.`;
+      return;
+    }
     const from = S.hubIp ? `from="${S.hubIp}${local ? ',172.16.0.0/12' : ''}",` : '';
     const run = locked ? 'python3 $HOME/.gpuwatch/gpuwatch.py --stream --installed --interval 1' : 'python3 - --stream --interval 1';
     const line = `${from}restrict,command="${run}" ${S.pubkey}`;
@@ -447,6 +461,11 @@
           S.pins = j.pins || {}; S.apiToken = j.api_token || ''; S.hubIp = j.hub_ip || '';
           S.collectorSha = /^[0-9a-f]{64}$/.test(j.collector_sha256 || '') ? j.collector_sha256 : '';
           S.installCode = /^[\w-]{16,64}$/.test(j.install_code || '') ? j.install_code : '';
+          S.setupSha = /^[0-9a-f]{64}$/.test(j.setup_sha256 || '') ? j.setup_sha256 : '';
+          S.collectorRev = Number.isInteger(j.collector_rev) ? j.collector_rev : 1;
+          document.getElementById('dedRow').hidden = !S.setupSha;
+          document.getElementById('dedUser').textContent = S.sshUser;
+          document.getElementById('sessInfo').textContent = `— a sign-in lasts ${j.session_days >= 1 ? Math.round(j.session_days) + ' day' + (Math.round(j.session_days) === 1 ? '' : 's') : Math.round(j.session_days * 24) + ' hours'}` + (j.two_step ? ', with an authenticator code' : '');
           S.hosts = j.hosts.map(normHost).filter(Boolean);
           showMqtt(j.mqtt); showNtfy(j.ntfy);
         }
@@ -772,8 +791,8 @@
       const sz = p ? (p.gpu_mem != null ? p.gpu_mem : p.host_mem) : 0;
       if (p && sz > 1073741824) out.push(`<span class="chip proc" title="${esc(p.command)}"><b>process</b>${esc(shortCmd(p.command))} <i>· ${gi1(sz)}</i></span>`);
     }
-    if (j.installed && S.version && j.version && j.version !== S.version)
-      out.unshift(`<span class="chip warn" title="The collector installed on this machine is not the hub's version. It keeps working; run the Locked command from Manage machines on it again to update."><span class="dot"></span><b>collector v${esc(j.version)}</b>hub is v${esc(S.version)}</span>`);
+    if (j.installed && S.collectorRev && j.rev !== S.collectorRev)
+      out.unshift(`<span class="chip warn" title="The collector installed on this machine is older than the one this hub would send. It keeps working; run the command from Manage machines on it again to update."><span class="dot"></span><b>collector v${esc(j.version)}</b>update it (hub is v${esc(S.version)})</span>`);
     if (ho.pressure === 'warning' || ho.pressure === 'critical')
       out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
@@ -1375,7 +1394,7 @@
     window.addEventListener('resize', () => { for (const h of S.hosts) { render(h); drawWin(h); } });
     document.getElementById('expAll').onclick = () => S.hosts.forEach(h => setExpanded(h, true));
     document.getElementById('colAll').onclick = () => S.hosts.forEach(h => setExpanded(h, false));
-    for (const [id, k] of [['lockMode', 'locked'], ['hubLocal', 'hubLocal']]) {
+    for (const [id, k] of [['lockMode', 'locked'], ['hubLocal', 'hubLocal'], ['dedMode', 'dedicated']]) {
       const box = document.getElementById(id);
       box.checked = !!store.get(k, false);
       box.onchange = () => { store.set(k, box.checked); showKeyCmd(); };
@@ -1409,6 +1428,17 @@
       location.href = '/login';
     };
     document.getElementById('copyKey').onclick = () => copy(S.pubkey);
+    // signing everyone out asks via a second click, like removing a machine
+    const la = document.getElementById('logoutAll');
+    la.onclick = async () => {
+      if (!la._armed) {
+        la._armed = true; la.textContent = 'Click again: every browser is signed out';
+        setTimeout(() => { la._armed = false; la.textContent = 'Sign out everywhere'; }, 4000);
+        return;
+      }
+      try { await api('/logout-all', {method: 'POST'}); } catch(e) {}
+      location.href = '/login';
+    };
     // re-read the shared machine list now and then, so other browsers' edits show up
     setInterval(async () => {
       try {
