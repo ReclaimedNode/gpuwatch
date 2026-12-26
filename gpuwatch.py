@@ -59,7 +59,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
 COLLECTOR_REV = 1
@@ -2343,7 +2343,9 @@ class Mqtt:
         sock = socket.create_connection((self.host, self.port), timeout=10)
         if self.tls:
             import ssl
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2          # said out loud, whatever this Python's default is
+            sock = ctx.wrap_socket(sock, server_hostname=self.host)
         sock.settimeout(10)
         sock.sendall(mqtt_connect_packet("gpuwatch-" + secrets.token_hex(4), self.user, self.password,
                                          self.prefix + "/status", "offline", keepalive=int(self.interval * 6)))
@@ -2616,18 +2618,17 @@ class Alerts:
 
 PBKDF2_ITERS = 600000       # OWASP guidance for PBKDF2-HMAC-SHA256
 EXAMPLE_PASSWORDS = ("choose-a-long-passphrase",)       # what .env.example ships with: public, so never a password
-SHORT_PASSWORD = 12
+WARN_BELOW_CHARS = 12
 
 
 def parse_nets(text):
     """'192.168.1.5, 172.16.0.0/12' -> [ip_network, ...]; what can't be read is reported and left out."""
     nets = []
-    for part in re.split(r"[\s,]+", text or ""):
-        if part:
-            try:
-                nets.append(ipaddress.ip_network(part, strict=False))
-            except ValueError:
-                sys.stderr.write("gpuwatch: GPUWATCH_TRUSTED_PROXY: %r is not an address or network\n" % part[:60])
+    for n, part in enumerate([x for x in re.split(r"[\s,]+", text or "") if x], 1):
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            sys.stderr.write("gpuwatch: GPUWATCH_TRUSTED_PROXY: entry %d is not an address or network and is left out\n" % n)
     return nets
 
 
@@ -2723,9 +2724,9 @@ class Auth:
                 cfg.pop("pw")                          # an earlier start accepted it: replaced by a generated one below
                 self.sessions = {}
             env_pw = ""
-        elif env_pw and len(env_pw) < SHORT_PASSWORD:
+        elif env_pw and len(env_pw) < WARN_BELOW_CHARS:
             sys.stderr.write("gpuwatch: GPUWATCH_PASSWORD has fewer than %d characters. A longer passphrase is "
-                             "much harder to guess.\n" % SHORT_PASSWORD)
+                             "much harder to guess.\n" % WARN_BELOW_CHARS)
         if env_pw:
             if not (cfg.get("pw") and self._verify(env_pw, cfg["pw"])):
                 if cfg.get("pw"):
@@ -3077,8 +3078,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
                     html = f.read()
-                hashes = ["'sha256-%s'" % base64.b64encode(hashlib.sha256(m.encode("utf-8")).digest()).decode()
-                          for m in re.findall(r"<script>(.*?)</script>", html, re.S)]
+                # the page is our own file with plain <script> ... </script> blocks: cut them out by position
+                blocks = [part.split("</script>", 1)[0] for part in html.split("<script>")[1:] if "</script>" in part]
+                hashes = ["'sha256-%s'" % base64.b64encode(hashlib.sha256(m.encode("utf-8")).digest()).decode() for m in blocks]
                 cls._script_hash = " ".join(hashes) or "'none'"
             except OSError:
                 cls._script_hash = "'none'"

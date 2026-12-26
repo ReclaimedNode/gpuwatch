@@ -694,7 +694,8 @@
     e.note.textContent = (j.kind === 'apple'
       ? 'Apple Silicon has no per-process GPU memory accounting: processes below are the top users of unified memory (footprint).' +
         (j.power_metrics ? '' : '  Clock/power need powermetrics: run as root, or allow passwordless sudo for /usr/bin/powermetrics (see README).') + '\n'
-      : '') + (j.installed ? `Collector: installed on this machine (v${j.version}), locked: the hub's key can only start it.`
+      : '') + (j.installed ? (j.rev === S.collectorRev ? `Collector: installed on this machine and up to date, locked: the hub's key can only start it.`
+                                                              : `Collector: installed on this machine (from v${j.version}) and locked, but older than this hub's: run the command from Manage machines on it again.`)
                            : 'Collector: sent by the hub each time (not locked, see Manage machines).');
 
     // charts
@@ -1444,6 +1445,11 @@
       try {
         const j = await (await api('/config', {cache:'no-store'})).json();
         if (Array.isArray(j.hosts) && j.hosts.join() !== S.hosts.join()) { S.hosts = j.hosts; build(); }
+        // the hub was updated while this page was open: load the new page, once per version
+        if (j.version && S.version && String(j.version).slice(0, 20) !== S.version) {
+          let seen = null; try { seen = sessionStorage.getItem('gw_reloaded_for'); } catch(e) {}
+          if (seen !== j.version) { try { sessionStorage.setItem('gw_reloaded_for', j.version); } catch(e) {} location.reload(); return; }
+        }
         showMqtt(j.mqtt); showNtfy(j.ntfy); showVersion(j.version);
         if (/^[\w-]{16,64}$/.test(j.install_code || '') && j.install_code !== S.installCode) { S.installCode = j.install_code; showKeyCmd(); }
       } catch(e) {}
