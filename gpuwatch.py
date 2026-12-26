@@ -10,6 +10,7 @@ This one file is both halves:
       NVIDIA (Linux):        nvidia-smi (plus /proc/meminfo where the GPU shares the system's memory: DGX Spark)
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), powermetrics (clock/power, root only)
+      Memory pressure:       /proc/meminfo and /proc/pressure/memory on Linux; sysctl on macOS
       CPU (any machine):     /proc/stat, /proc/cpuinfo, /sys cpufreq and hwmon on Linux; top and sysctl on macOS
 
 Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API token)
@@ -50,7 +51,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -326,6 +327,30 @@ def find_cpu_temp_files(sysfs="/sys"):
     return found[:4]
 
 
+def parse_psi(text):
+    """`/proc/pressure/memory` -> (some avg10, full avg10): % of the last 10 s that some / all tasks waited for memory."""
+    out = []
+    for kind in ("some", "full"):
+        m = re.search(r"^%s avg10=([\d.]+)" % kind, text, re.M)
+        out.append(num(m.group(1)) if m else None)
+    return tuple(out)
+
+
+def parse_mac_memory(text):
+    """`sysctl vm.swapusage kern.memorystatus_vm_pressure_level` -> the swap and pressure part of the host block."""
+    out = dict(NO_PRESSURE)
+    for field, word in (("swap_used", "used"), ("swap_total", "total")):
+        m = re.search(r"\b%s = ([\d.,]+[BKMGT]?)" % word, text)
+        out[field] = parse_size(m.group(1).replace(",", ".")) if m else None
+    m = re.search(r"pressure_level: (\d+)", text)
+    out["mem_pressure"] = {"1": "normal", "2": "warning", "4": "critical"}.get(m.group(1)) if m else None
+    return out
+
+
+# mem_pressure: normal / warning / critical, or None where the machine doesn't say
+NO_PRESSURE = {"swap_used": None, "swap_total": None, "mem_pressure": None, "mem_stall": None}
+
+
 def load_avg():
     try:
         return [round(x, 2) for x in os.getloadavg()]
@@ -394,6 +419,19 @@ class LinuxHost:
         total = info.get("MemTotal", 0)
         return total - info.get("MemAvailable", 0), total
 
+    def pressure(self):
+        """Swap and how much work is waiting for memory: the kernel's own count (PSI), readable by any user."""
+        out = dict(NO_PRESSURE)
+        info = dict(re.findall(r"^(Swap\w+):\s+(\d+)", _read(os.path.join(self.proc, "meminfo")), re.M))
+        if "SwapTotal" in info and "SwapFree" in info:
+            out["swap_total"] = int(info["SwapTotal"]) * 1024
+            out["swap_used"] = max(0, int(info["SwapTotal"]) - int(info["SwapFree"])) * 1024
+        some, full = parse_psi(_read(os.path.join(self.proc, "pressure/memory")))
+        if some is not None:
+            out["mem_stall"] = some
+            out["mem_pressure"] = "critical" if (full or 0) >= 10 else "warning" if some >= 10 else "normal"
+        return out
+
     def proc_info(self, pid):
         d = {"user": "?", "cpu": None, "host_mem": None, "command": "?"}
         try:
@@ -439,7 +477,7 @@ class LinuxHost:
         cpu = {"model": self.model, "cores": self.cores, "threads": len(per) or os.cpu_count(),
                "util": None if util is None else round(util, 1), "per_core": per,
                "clock": self.clock(), "clock_max": self.max_clock, "temp": self.temp(), "load": load_avg()}
-        return {"cpu": cpu["util"], "mem_used": used, "mem_total": total}, cpu
+        return dict(self.pressure(), cpu=cpu["util"], mem_used=used, mem_total=total), cpu
 
 
 # ----------------------------------------------------------------------------- NVIDIA
@@ -667,10 +705,11 @@ class Apple:
                 p["command"] = redact(full.get(p["pid"], p["command"]))[:500]
         cpu = re.findall(r"CPU usage:\s*([\d.]+)% user,\s*([\d.]+)% sys", out)
         mem = re.findall(r"PhysMem:\s*(\S+) used", out)
+        pressure = parse_mac_memory(run(["sysctl", "vm.swapusage", "kern.memorystatus_vm_pressure_level"]))
         with self.lock:
             self.top = {"procs": procs,
                         "cpu": (float(cpu[-1][0]) + float(cpu[-1][1])) if cpu else None,
-                        "mem_used": parse_size(mem[-1]) if mem else None}
+                        "mem_used": parse_size(mem[-1]) if mem else None, "pressure": pressure}
 
     def _pm_loop(self):
         while True:
@@ -720,7 +759,7 @@ class Apple:
             "fan": None, "clock_gr": pm.get("freq"), "clock_mem": None,
             "bus": ("%d-core GPU" % int(cores.group(1))) if cores else "Unified memory",
         }
-        host = {"cpu": top["cpu"], "mem_used": top["mem_used"], "mem_total": self.memsize}
+        host = dict(top.get("pressure") or NO_PRESSURE, cpu=top["cpu"], mem_used=top["mem_used"], mem_total=self.memsize)
         cpu = dict(self.cpu_static, util=None if top["cpu"] is None else round(min(100.0, top["cpu"]), 1),
                    per_core=[], clock=None, clock_max=None, temp=None, load=load_avg())
         return {"kind": "apple", "host": host, "cpu": cpu, "gpus": [gpu], "procs": top["procs"],
@@ -777,6 +816,10 @@ class Demo:
                        "temp": None if apple else round(temp + util * 0.6 + random.uniform(-1, 1), 1),
                        "load": [round(threads * util / 100 * f, 2) for f in (1.0, 0.92, 0.85)]}
         snap["host"]["cpu"] = snap["cpu"]["util"]
+        # the Mac with little memory runs short of it now and then, so the demo shows what that looks like
+        tight = self.mode == "applemax" and math.sin(t / 15) > -0.3
+        snap["host"].update(swap_total=(4 if tight else 2) * GiB, swap_used=int(3.1 * GiB) if tight else 0,
+                            mem_pressure="warning" if tight else "normal", mem_stall=None if apple else 0.0)
         return snap
 
     def _collect(self):
@@ -894,10 +937,11 @@ def _env_float(name, default):
 
 RESCAN_SECONDS = max(60.0, _env_float("GPUWATCH_RESCAN_HOURS", 6) * 3600)   # full port scan interval
 CHECK_SECONDS = 30      # TCP liveness check of services already found
+RETRY_SECONDS = (30, 60, 120, 240, 480, 960)   # a new port that isn't a known service yet: a big model can take a while to load
 REFRESH_SECONDS = 300   # re-read a known service's version / model list (one request to an endpoint it has)
 DROP_AFTER = 3          # failed checks before a service is dropped until the next full scan
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-KIND_LABEL = {"vllm": "vLLM", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
+KIND_LABEL = {"vllm": "vLLM", "mlxserve": "mlx-serve", "llamacpp": "llama.cpp", "tensorfold": "TensorFold", "ollama": "Ollama", "openai": "OpenAI API",
               "invokeai": "InvokeAI", "comfyui": "ComfyUI", "plex": "Plex", "jellyfin": "Jellyfin", "frigate": "Frigate",
               "custom": "service"}
 
@@ -1065,6 +1109,7 @@ def identify(base, key=None, loose=False):
         st2, ver = http_get(base + "/api/version")
         return {"kind": "frigate", "version": ver.strip()[:20] if st2 == 200 else "", "cameras": len(j["cameras"])}
     st, body, hdrs = http_get(base + "/v1/models", key=key, want_headers=True, timeout=2.0)
+    loading = st == 503              # llama.cpp and mlx-serve answer this while the model is loading
     if st == 200:
         j = jload(body)
         if isinstance(j, dict) and isinstance(j.get("data"), list):
@@ -1076,6 +1121,8 @@ def identify(base, key=None, loose=False):
                 kind = "vllm"
             elif "tensorfold" in owners:         # before the Ollama check: it answers /api/ps too
                 kind = "tensorfold"
+            elif "mlx-serve" in owners:          # before the /props and Ollama checks: it answers both
+                kind = "mlxserve"
             elif "llamacpp" in owners:
                 kind = "llamacpp"
             else:
@@ -1101,7 +1148,29 @@ def identify(base, key=None, loose=False):
     j = jload(body) if st == 200 else None
     if isinstance(j, dict) and isinstance(j.get("models"), list):
         return {"kind": "ollama", "models": []}
-    return None
+    return {"kind": "loading"} if loading else None
+
+
+SPEECH_WORDS = ("kokoro", "whisper", "parakeet", "tts", "stt", "asr", "voxtral", "chatterbox", "marvis", "sesame", "orpheus")
+
+
+def service_label(f):
+    """What to call a detected service on the dashboard."""
+    label = KIND_LABEL.get(f["kind"], f["kind"])
+    if f["kind"] == "openai":
+        proc, owner = (f.get("proc") or "").lower(), (f.get("owner") or "").lower()
+        names = [str(m).lower() for m in f.get("models") or []]
+        mlx = any("mlx" in n for n in names)
+        if "omlx" in proc or "omlx" in owner:
+            label = "oMLX"
+        elif "tensorfold" in proc or "tensorfold" in owner:
+            label = "TensorFold"
+        # every model, not any: an mlx-vlm server also lists a Whisper model it could load
+        elif names and all(any(w in n for w in SPEECH_WORDS) for n in names):
+            label = "Speech (mlx-audio)" if mlx else "Speech API"
+        elif "mlx" in proc or mlx:
+            label = "MLX server"
+    return label
 
 
 def refresh_identity(kind, base, key=None):
@@ -1123,7 +1192,7 @@ def refresh_identity(kind, base, key=None):
     if kind == "frigate":
         st, body = http_get(base + "/api/version")
         return {"version": body.strip()[:20]} if st == 200 and body.strip() else {}
-    if kind in ("vllm", "tensorfold", "llamacpp", "openai", "ollama"):
+    if kind in ("vllm", "tensorfold", "mlxserve", "llamacpp", "openai", "ollama"):
         st, body = http_get(base + "/v1/models", key=key, timeout=2.0)
         j = jload(body) if st == 200 else None
         if isinstance(j, dict) and isinstance(j.get("data"), list):
@@ -1135,10 +1204,12 @@ class Services:
     """Finds model/image servers on this machine and polls their load.
 
     A full scan (every listening port plus KNOWN_PORTS) runs once at startup and then every
-    RESCAN_SECONDS. Between scans nothing is probed over HTTP for discovery: the services already
-    found get a cheap TCP connect every CHECK_SECONDS, and one that stops listening is dropped after
-    DROP_AFTER failed checks. A port that appears later is picked up by the next full scan (or when
-    the hub restarts this agent, e.g. after the host list or pins change).
+    RESCAN_SECONDS. In between, every CHECK_SECONDS, the services already found get a cheap TCP
+    connect (one that stops listening is dropped after DROP_AFTER failed checks) and the list of
+    listening ports is compared with the last one. Only a port that was not there before is probed
+    over HTTP, so a server that starts later, or comes back after it was dropped, shows up within
+    CHECK_SECONDS of being ready. A new port that isn't a known service (yet) is tried again after
+    RETRY_SECONDS and then left alone until the next full scan.
 
     A known service's version and model list are re-read (refresh_identity: one request) every
     REFRESH_SECONDS, and straight away when it comes back after not answering, so an updated or
@@ -1155,6 +1226,9 @@ class Services:
         self.ttft_hist = {}      # base -> deque of (time, TTFT histogram buckets)
         self.down = {}           # base -> when it last failed to answer; its identity is re-read once it is back
         self.refreshed = {}      # base -> time its identity was last read
+        self.ports = set()       # ports that were listening at the last check
+        self.pending = {}        # new port -> [times probed, time of the next probe]
+        self.prefill = {}        # base -> deque of (time, prompt tokens done) of the prompt being read
         threading.Thread(target=self._loop, daemon=True).start()
 
     def snapshot(self):
@@ -1173,6 +1247,7 @@ class Services:
                     self._discover()
                 elif now - last_check > CHECK_SECONDS:
                     self._check_alive()
+                    self._check_new()
                     last_check = time.time()
                 self._poll()
                 self._refresh()
@@ -1222,43 +1297,110 @@ class Services:
                     self.fails.pop(base, None)
         if dropped:
             with self.lock:
+                self.ports -= {f.get("port") for f in self.found if f["_base"] in dropped}    # new again once it is back
                 self.found = [f for f in self.found if f["_base"] not in dropped]
 
-    def _discover(self):
-        self.last_full = time.time()     # set before scanning so a failing scan is not retried every pass
+    @staticmethod
+    def _open_ports():
+        """listening_ports(), plus the KNOWN_PORTS that accept a connection: where the SSH user can't see
+        other users' sockets (macOS), the list alone misses them."""
         ports = listening_ports()
-        self._diag = {"listening": len(ports), "named": sum(1 for _, (h, p) in ports.items() if p)}
-        cands = {}
-        for port, (host, proc) in ports.items():
-            if port in SKIP_PORTS or port >= 49152:
-                continue
-            cands[port] = (host, proc)
         for port in KNOWN_PORTS:
-            cands.setdefault(port, ("127.0.0.1", ""))
-        items = sorted(cands.items())[:200]
+            if port not in ports:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+                    ports[port] = ("127.0.0.1", "")
+                except OSError:
+                    pass
+        return {p: v for p, v in ports.items() if p not in SKIP_PORTS and p < 49152}
 
-        def probe(item):
-            port, (host, proc) = item
-            base = "http://%s:%d" % (host, port)
+    def _pin(self, port):
+        """(url, key, name) of the pin for this port, or None."""
+        for pin in self.pins[:8]:
+            url = str(pin.get("url", "")).rstrip("/")
+            if LOCAL_URL_RE.match(url) and urllib.parse.urlsplit(url).port == port:
+                return url, pin.get("key") or None, pin.get("name") or ""
+        return None
+
+    def _probe(self, item):
+        port, (host, proc) = item
+        base, pin = "http://%s:%d" % (host, port), self._pin(port)
+        if pin:
+            r = identify(pin[0], key=pin[1], loose=True)
+            if r:
+                r.update(port=port, proc=proc, pinned=True, name=pin[2], _base=pin[0], _key=pin[1])
+        else:
             r = identify(base, loose=port in KNOWN_PORTS)
             if r:
                 r.update(port=port, proc=proc, _base=base)
-            return r
+        return r
 
-        found = []
+    def _probe_all(self, items):
         try:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=16) as ex:
-                found = [r for r in ex.map(probe, items) if r]
+                return list(ex.map(self._probe, items))
         except Exception:
-            found = [r for r in map(probe, items) if r]
+            return [self._probe(i) for i in items]
+
+    def _check_new(self):
+        """Probe the ports that started listening since the last check, and the ones due for another try."""
+        now, ports = time.time(), self._open_ports()
+        with self.lock:
+            known = {f.get("port") for f in self.found}
+        for port in set(ports) - self.ports - known:
+            self.pending[port] = [0, now]
+        self.ports = set(ports)
+        self.pending = {p: v for p, v in self.pending.items() if p in ports and p not in known}
+        due = sorted(p for p, v in self.pending.items() if v[1] <= now)[:40]
+        if not due:
+            return
+        for port, r in zip(due, self._probe_all([(p, ports[p]) for p in due])):
+            if r and r["kind"] != "loading":
+                self.pending.pop(port)
+                self._add(r)
+            else:
+                self._retry(port)
+
+    def _retry(self, port):
+        n = self.pending.get(port, [0])[0]
+        if n < len(RETRY_SECONDS):
+            self.pending[port] = [n + 1, time.time() + RETRY_SECONDS[n]]
+        else:
+            self.pending.pop(port, None)
+
+    def _add(self, f):
+        """Show a service that was found between two full scans."""
+        f["name"] = f.get("name") or service_label(f)
+        base = f["_base"]
+        self.down.pop(base, None)
+        self.fails.pop(base, None)
+        self.refreshed[base] = time.time()
+        with self.lock:
+            self.found = sorted([g for g in self.found if g["_base"] != base] + [f], key=lambda g: (g.get("port") or 0))
+            self._diag = dict(self.diag(), services=len(self.found))
+
+    def _discover(self):
+        self.last_full = time.time()     # set before scanning so a failing scan is not retried every pass
+        ports = self._open_ports()
+        self._diag = {"listening": len(ports), "named": sum(1 for _, (h, p) in ports.items() if p)}
+        self.ports, self.pending = set(ports), {}
+        items = [i for i in sorted(ports.items())[:200] if not self._pin(i[0])]
+        found = []
+        for (port, _), r in zip(items, self._probe_all(items)):
+            if r and r["kind"] == "loading":
+                self._retry(port)          # still starting: don't wait for the next full scan
+            elif r:
+                found.append(r)
         # pinned services (from the dashboard): always shown, may carry an API key
         for pin in self.pins[:8]:
             url = str(pin.get("url", "")).rstrip("/")
             if not url or not LOCAL_URL_RE.match(url):
                 continue
             key = pin.get("key") or None
-            r = identify(url, key=key, loose=True) or {"kind": "custom", "models": []}
+            r = identify(url, key=key, loose=True)
+            if not r or r["kind"] == "loading":
+                r = {"kind": "custom", "models": []}
             m = re.search(r":(\d+)$", url.split("//")[-1])
             port = int(m.group(1)) if m else None
             r.update(port=port, proc="", pinned=True, name=pin.get("name") or "", _base=url, _key=key)
@@ -1266,20 +1408,7 @@ class Services:
             found.append(r)
         for f in found:
             if not f.get("name"):
-                proc = (f.get("proc") or "").lower()
-                label = KIND_LABEL.get(f["kind"], f["kind"])
-                models = " ".join(f.get("models") or []).lower()
-                owner = (f.get("owner") or "").lower()
-                if f["kind"] == "openai":
-                    if "omlx" in proc or "omlx" in owner:
-                        label = "oMLX"
-                    elif "tensorfold" in proc or "tensorfold" in owner:
-                        label = "TensorFold"
-                    elif any(w in models for w in ("kokoro", "whisper", "parakeet", "tts", "stt")):
-                        label = "Speech (mlx-audio)" if "mlx" in models else "Speech API"
-                    elif "mlx" in proc or "mlx" in models:
-                        label = "MLX server"
-                f["name"] = label
+                f["name"] = service_label(f)
         found.sort(key=lambda f: (f.get("port") or 0))
         self._diag["services"] = len(found)
         self._diag["last_scan"] = int(time.time())
@@ -1290,11 +1419,24 @@ class Services:
             for f in found:   # keep last live numbers until the next poll
                 o = old.get(f["_base"])
                 if o:
-                    for k in ("running", "queued", "tps", "prefill_tps", "kv_cache", "ttft_p50", "ttft_p95", "loaded"):
+                    for k in ("running", "queued", "tps", "prefill_tps", "kv_cache", "ttft_p50", "ttft_p95", "loaded", "no_metrics"):
                         if k in o:
                             f.setdefault(k, o[k])
             self.found = found
             self.fails = {}
+
+    def _prefill_rate(self, base, now, prefilling, done):
+        """Prompt tok/s of the prompt being read now. The count moves a chunk of thousands of tokens at a time,
+        so the rate is taken over up to 30 s."""
+        q = self.prefill.setdefault(base, deque())
+        if not prefilling or done is None or (q and done < q[-1][1]):
+            q.clear()
+        if not prefilling or done is None:
+            return None if done is None else 0.0
+        q.append((now, done))
+        while len(q) > 2 and now - q[0][0] > 30:
+            q.popleft()
+        return round((q[-1][1] - q[0][1]) / (now - q[0][0]), 1) if now > q[0][0] else 0.0
 
     def _poll(self):
         with self.lock:
@@ -1304,7 +1446,7 @@ class Services:
             base, key, kind = f["_base"], f.get("_key"), f["kind"]
             upd = {}
             st = 0                # stays 0 for kinds that are not polled; None = the service did not answer
-            if kind in ("vllm", "tensorfold", "llamacpp"):
+            if kind in ("vllm", "tensorfold", "mlxserve", "llamacpp"):
                 st, body = http_get(base + "/metrics", key=key, timeout=1.5)
                 if st == 200 and body:
                     if kind == "vllm":
@@ -1314,6 +1456,17 @@ class Services:
                         if kv is None:
                             kv = prom_avg(body, "vllm:gpu_cache_usage_perc")
                         ttft = prom_hist(body, "vllm:time_to_first_token_seconds")
+                    elif kind == "mlxserve":
+                        # vLLM's names, but those token counters move only when a request finishes. Its own ones are live
+                        # (decoded_total; older versions have only a gauge), prompt progress is handled below.
+                        run_, que = prom_sum(body, "vllm:num_requests_running"), prom_sum(body, "vllm:num_requests_waiting")
+                        tok = next((v for v in (prom_sum(body, n) for n in (
+                            "mlx_serve:generation_tokens_decoded_total", "mlx_serve:generation_tokens_live",
+                            "vllm:generation_tokens_total")) if v is not None), None)
+                        ptok, kv, ttft = None, None, prom_hist(body, "vllm:time_to_first_token_seconds")
+                        upd["prefill_tps"] = self._prefill_rate(base, now, prom_sum(body, "mlx_serve:requests_prefilling"),
+                                                                prom_sum(body, "mlx_serve:prefill_tokens_live"))
+                        upd["no_metrics"] = False
                     elif kind == "tensorfold":
                         run_, que = prom_sum(body, "tensorfold:requests_running"), prom_sum(body, "tensorfold:requests_waiting")
                         # its token counter moves only when a request finishes; the live ones are in a gauge
@@ -1354,6 +1507,8 @@ class Services:
                         if max(delta.values() or [0]) > 0:
                             upd["ttft_p50"] = hist_quantile(delta, 0.5)
                             upd["ttft_p95"] = hist_quantile(delta, 0.95)
+                elif kind == "mlxserve" and st == 503:     # started without --metrics
+                    upd.update(no_metrics=True, running=None, queued=None, tps=None, prefill_tps=None, ttft_p50=None, ttft_p95=None)
                 elif kind == "llamacpp":
                     st, body = http_get(base + "/slots", key=key)
                     j = jload(body) if st == 200 else None
@@ -1413,7 +1568,8 @@ def demo_services(mode):
                 {"kind": "plex", "name": "Plex", "port": 32400, "version": "1.42.2"},
                 {"kind": "frigate", "name": "Frigate", "port": 5000, "version": "0.16.2", "cameras": 4, "fps": 20.0}]
     if mode == "apple":
-        return [{"kind": "openai", "name": "oMLX", "port": 8000, "models": ["Qwen3.8-27B-MLX-8bit", "UI-TARS-1.5-7B-8bit"], "auth": False},
+        return [{"kind": "mlxserve", "name": "mlx-serve", "port": 8002, "models": ["gemma4-31b"], "no_metrics": True},
+                {"kind": "openai", "name": "oMLX", "port": 8000, "models": ["Qwen3.8-27B-MLX-8bit", "UI-TARS-1.5-7B-8bit"], "auth": False},
                 {"kind": "openai", "name": "OpenAI API", "port": 8001, "models": ["DeepSeek-V4.1-Flash"], "proc": "python3.12"}]
     if mode == "invoke":
         return [{"kind": "invokeai", "name": "InvokeAI", "port": 9090, "version": "6.9.0", "running": 1, "queued": 2, "busy": True}]
@@ -2017,6 +2173,8 @@ HA_SENSORS = [
     ("cpu_temp_c", "CPU temperature", "°C", "temperature", "measurement", None),
     ("load_1m", "CPU load (1 min)", None, None, "measurement", "mdi:gauge"),
     ("ram_percent", "RAM", "%", None, "measurement", "mdi:memory"),
+    ("swap_used_gb", "Swap used", "GiB", "data_size", "measurement", None),
+    ("mem_pressure", "Memory pressure", None, None, None, "mdi:gauge-full"),
     ("model", "Model", None, None, None, "mdi:brain"),
 ]
 
@@ -2331,6 +2489,9 @@ def _efficiency(tps, watts):
     return round(tps / watts, 3) if tps and watts and watts > 0 else None
 
 
+PRESSURE_LEVELS = {"normal": 0, "warning": 1, "critical": 2}
+
+
 def prometheus(snaps):
     fams, order = {}, []
 
@@ -2377,6 +2538,11 @@ def prometheus(snaps):
         add("host_cpu_percent", "Host CPU", _lbl(**M), ho.get("cpu"))
         add("host_memory_used_bytes", "Host RAM used", _lbl(**M), ho.get("mem_used"))
         add("host_memory_total_bytes", "Host RAM total", _lbl(**M), ho.get("mem_total"))
+        add("host_swap_used_bytes", "Swap used", _lbl(**M), ho.get("swap_used"))
+        add("host_swap_total_bytes", "Swap total (macOS grows it on demand)", _lbl(**M), ho.get("swap_total"))
+        add("host_memory_pressure_level", "Memory pressure: 0 normal, 1 warning, 2 critical", _lbl(**M),
+            PRESSURE_LEVELS.get(str(ho.get("mem_pressure"))))
+        add("host_memory_stall_percent", "Share of the last 10 s in which some task waited for memory (Linux)", _lbl(**M), ho.get("mem_stall"))
         cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
         add("host_cpu_temperature_celsius", "CPU package temperature (Linux)", _lbl(**M), cp.get("temp"))
         add("host_cpu_clock_mhz", "Average CPU clock across cores (Linux)", _lbl(**M), cp.get("clock"))
@@ -2428,7 +2594,7 @@ def summary_one(target, snap, err):
     models = first.get("models") if isinstance(first.get("models"), list) else []
     ssum = lambda key: sum(fnum(x.get(key)) or 0 for x in svcs)
     ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
-    hm, hmt = fnum(ho.get("mem_used")), fnum(ho.get("mem_total"))
+    hm, hmt, swap = fnum(ho.get("mem_used")), fnum(ho.get("mem_total")), fnum(ho.get("swap_used"))
     cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
     load = cp.get("load") if isinstance(cp.get("load"), list) and cp.get("load") else [None]
     rnd = lambda v, n=0: (round(v, n) if n else round(v)) if v is not None else None
@@ -2444,6 +2610,8 @@ def summary_one(target, snap, err):
         "energy_kwh": round(wh / 1000.0, 3) if wh is not None else None,
         "cpu_percent": round(fnum(ho.get("cpu"))) if fnum(ho.get("cpu")) is not None else None,
         "ram_percent": round(100.0 * hm / hmt) if hm is not None and hmt else None,
+        "swap_used_gb": round(swap / GiB, 1) if swap is not None else None,
+        "mem_pressure": ho.get("mem_pressure") if str(ho.get("mem_pressure")) in PRESSURE_LEVELS else None,
         "cpu_temp_c": rnd(fnum(cp.get("temp"))), "cpu_clock_mhz": rnd(fnum(cp.get("clock"))),
         "load_1m": rnd(fnum(load[0]), 2),
         "service": first.get("name"), "model": (models or [None])[0],

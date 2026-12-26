@@ -2,7 +2,7 @@
 
 **An nvtop-style web dashboard for every GPU machine on your LAN: NVIDIA and Apple Silicon side by side, with no agent to install.**
 
-One small container (the *hub*) connects to each machine over SSH, runs a tiny collector in memory, and streams live GPU stats back to a single page. It also recognises what each machine is serving (vLLM, TensorFold, llama.cpp, Ollama, oMLX, InvokeAI, ComfyUI, Plex, Jellyfin, Frigate) and shows requests, queue and tokens/s.
+One small container (the *hub*) connects to each machine over SSH, runs a tiny collector in memory, and streams live GPU stats back to a single page. It also recognises what each machine is serving (vLLM, TensorFold, mlx-serve, llama.cpp, Ollama, oMLX, InvokeAI, ComfyUI, Plex, Jellyfin, Frigate) and shows requests, queue and tokens/s.
 
 ![Fleet overview](docs/screenshots/overview.png)
 
@@ -26,6 +26,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 - **Detail windows:** ⧉ opens a machine in a floating window that you can move, resize and stack. It shows per-GPU tiles with utilization rings and VRAM/power bars, headline tok/s with a sparkline, and a serving panel (prefill/decode tok/s, TTFT p50/p95, running/waiting, KV cache %), plus graphs and processes. Esc closes the top one.
 - **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature (one reading per GPU), a CPU usage bar with RAM and CPU temperature, and status. Click a card for the full nvtop-style view: per-GPU lines, PCIe RX/TX, the CPU with a bar per core, graphs and a process table.
 - **CPU:** model and core count, total and per-core usage, clock, package temperature and load average, with its own graph (15 minutes sample by sample, 1 to 24 hours from the hub's history). Nothing extra to install or allow: Linux reads `/proc` and `/sys` as the normal SSH user; macOS shows usage, P/E cores and load (clock and temperature there would need root, so they are left out). CPU power is not measured.
+- **Memory pressure and swap:** a chip on the card warns when a machine runs short of memory, before the system starts stopping programs. macOS reports the level itself, Linux the share of time spent waiting for memory. No root needed.
 - **Graphs from 1 minute to 24 hours:** the last 15 minutes sample by sample; 1, 6 and 24 hours from one-minute averages (utilization, memory, temperature, GPU power and tok/s) that the hub keeps on disk, so they survive a restart or update.
 - **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
 - **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
@@ -37,6 +38,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
   |---|---|
   | vLLM | model, running/queued, prefill and decode tok/s, TTFT p50/p95, KV cache % |
   | TensorFold | model, running/queued, prefill and decode tok/s, TTFT p50/p95, KV cache % |
+  | mlx-serve (started with `--metrics`) | model, running/queued, prefill and decode tok/s, TTFT p50/p95 |
   | llama.cpp `llama-server` | model, busy slots (+ prefill/decode tok/s, queue and KV cache with `--metrics`) |
   | Ollama | loaded models |
   | oMLX and other OpenAI-compatible APIs | model list |
@@ -112,7 +114,7 @@ Agent-side settings (read by the `gpuwatch` process on each machine, e.g. set in
 
 | Variable | Default | |
 |---|---|---|
-| `GPUWATCH_RESCAN_HOURS` | `6` | full scan of listening ports for model servers; between scans only known services are checked (TCP connect), and their version and model list are re-read every 5 minutes and right after a restart |
+| `GPUWATCH_RESCAN_HOURS` | `6` | full scan of listening ports for model servers; between scans, known services are checked (TCP connect) and only ports that just started listening are probed, both every 30 seconds; the known services' version and model list are re-read every 5 minutes and right after a restart |
 | `GPUWATCH_SKIP_PORTS` | none | extra comma-separated ports never probed (arr stack, FlareSolverr and similar are skipped by default) |
 
 The `data/` volume holds the hub's SSH key, known hosts, machine list, pins, the password hash, sign-in sessions (hashed) and the 24-hour history with the energy counters. Keep it private and back it up.
@@ -128,7 +130,7 @@ Point the hub at the broker Home Assistant uses and every machine appears under 
       GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD}
 ```
 
-Each machine becomes a device with these entities: GPU utilization (average and busiest GPU), GPU memory (percent, used, free), GPU power, GPU energy (kWh, usable in the Energy dashboard), GPU temperature, tokens per second, efficiency (tok/s per watt), requests running and queued, CPU, CPU temperature, CPU load (1 min), RAM, the loaded model, and a **Reporting** connectivity sensor that turns off when the machine stops answering. That last one is the one to alert on.
+Each machine becomes a device with these entities: GPU utilization (average and busiest GPU), GPU memory (percent, used, free), GPU power, GPU energy (kWh, usable in the Energy dashboard), GPU temperature, tokens per second, efficiency (tok/s per watt), requests running and queued, CPU, CPU temperature, CPU load (1 min), RAM, swap used, memory pressure (`normal`, `warning` or `critical`), the loaded model, and a **Reporting** connectivity sensor that turns off when the machine stops answering. That last one and memory pressure are the ones to alert on.
 
 Topics, if you want them elsewhere:
 
@@ -157,7 +159,7 @@ Metrics (all prefixed `gpuwatch_`):
 
 | | |
 |---|---|
-| Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
+| Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `host_swap_used_bytes`/`_total_bytes`, `host_memory_pressure_level` (0 normal, 1 warning, 2 critical), `host_memory_stall_percent` (Linux), `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
 | CPU | `host_cpu_core_utilization_percent` (label: `core`), `host_cpu_temperature_celsius`, `host_cpu_clock_mhz`, `host_cpu_threads`, `host_load1`/`5`/`15` |
 | GPU | `gpu_utilization_percent`, `gpu_memory_used_bytes`/`_total_bytes`, `gpu_power_watts`, `gpu_power_limit_watts`, `gpu_temperature_celsius`, `gpu_fan_speed_percent`, `gpu_clock_graphics_mhz`, `gpu_clock_memory_mhz`, `gpu_encoder_utilization_percent`, `gpu_decoder_utilization_percent`, `gpu_pcie_rx_megabytes_per_second`/`_tx_` |
 | Process | `process_gpu_memory_bytes` (labels: `pid`, `user`, `command`, `gpu`) |
@@ -182,7 +184,7 @@ Energy and efficiency count GPU power only (what `nvidia-smi` or `powermetrics` 
             - { field: tps, label: tok/s }
 ```
 
-Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, `ram_percent`, `running`, `queued`, `model`.
+Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, `ram_percent`, `swap_used_gb`, `mem_pressure`, `running`, `queued`, `model`.
 
 `/api/summary` gives fleet totals; `/api/summary/<ip-or-hostname>` gives one machine.
 
@@ -210,6 +212,7 @@ Releases: bump `VERSION` in `gpuwatch.py`, add the section to [CHANGELOG.md](CHA
 - **"SSH key not authorized":** the key line isn't in that user's `~/.ssh/authorized_keys`, or the `from=` address doesn't match where the hub connects from.
 - **"host key changed":** the machine answers with a different SSH host key than the one the hub pinned the first time. After a reinstall or a hardware swap that is expected: click **Trust new host key** on its card. If nothing changed on that machine, find out what is answering at that address first.
 - **"stalled":** the SSH session is up but no data arrives. The hub reconnects by itself; if it keeps happening, run `nvidia-smi` on that machine and see whether it hangs.
+- **mlx-serve shows no live numbers:** it only reports them when it is started with `--metrics`.
 - **NVIDIA box shows no GPUs:** run `nvidia-smi` as the SSH user.
 - **Mac shows N/A for GPU% / memory:** `ioreg -r -d 1 -w 0 -c IOAccelerator | grep PerformanceStatistics` should print values.
 - **A service shows "API key needed":** pin it under **Manage machines → Pinned services** with `http://localhost:<port>` and its key.
