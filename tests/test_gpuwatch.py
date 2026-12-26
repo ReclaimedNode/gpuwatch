@@ -1047,7 +1047,8 @@ class FakeNtfy:
 
 class NtfyAlerts(unittest.TestCase):
     def alerts(self, url="https://ntfy.sh/lab-alerts", **env):
-        keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": ""}
+        keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": "",
+                "GPUWATCH_ALERT_GPU_LOST": "", "GPUWATCH_ALERT_FAN": ""}
         with mock.patch.dict(os.environ, dict(keep, **env)), mock.patch("sys.stderr"):
             return gw.Alerts(None, url, start=False)
 
@@ -1091,6 +1092,32 @@ class NtfyAlerts(unittest.TestCase):
         self.assertEqual(self.play(self.alerts(), steps), [(120, "rig: GPU at 88°C"), (330, "rig: GPU cooled down")])
         self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="0"), steps), [])
         self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="90"), steps), [])
+
+    @staticmethod
+    def rig(n=4, expected=4, fan=60, temp=65):
+        g = [{"index": i, "temp": 60, "fan": 55} for i in range(n)]
+        g[-1].update(temp=temp, fan=fan)
+        return {"hostname": "rig", "host": {}, "gpus": g, "gpus_expected": expected}
+
+    def test_a_gpu_that_dropped_out(self):
+        full, short = self.rig(), self.rig(3)
+        self.assertEqual(self.play(self.alerts(), [(60, full), (30, short), (60, full)]), [])           # a blip is not an alert
+        got = self.play(self.alerts(), [(60, full), (300, short), (300, full)])
+        self.assertEqual([t for _, t in got], ["rig lost a GPU", "rig has all its GPUs again"])
+        self.assertLessEqual(got[0][0], 60 + 70)
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_LOST="0"), [(60, full), (300, short)]), [])
+        self.assertEqual(self.play(self.alerts(), [(300, self.rig(3, expected=None))]), [])             # nothing known to compare with
+        # after the hub takes three as this machine's normal, the alert clears
+        self.assertEqual([t for _, t in self.play(self.alerts(), [(300, short), (300, self.rig(3, 3))])],
+                         ["rig lost a GPU", "rig has all its GPUs again"])
+
+    def test_a_fan_that_stopped(self):
+        ok, dead = self.rig(), self.rig(fan=0, temp=82)
+        got = self.play(self.alerts(), [(60, ok), (300, dead), (300, ok)])
+        self.assertEqual([t for _, t in got], ["rig: a GPU fan has stopped", "rig: GPU fans are turning again"])
+        self.assertEqual(self.play(self.alerts(), [(60, ok), (300, self.rig(fan=0, temp=45))]), [])     # fans that rest while the card is cool
+        self.assertEqual(self.play(self.alerts(), [(60, ok), (300, self.rig(fan=None, temp=82))]), [])  # no fan reading at all (Macs, liquid cooling)
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_FAN="0"), [(60, ok), (300, dead)]), [])
 
     def test_junk_and_removed_machines(self):
         a = self.alerts()
@@ -1352,6 +1379,37 @@ class HubHttp(unittest.TestCase):
             type(self).cookie = self.login("ci passphrase")                   # the other tests share one sign-in
         self.assertEqual(ok(self.cookie), 200)
 
+    def test_the_whole_fleet_in_one_answer(self):
+        self.assertEqual(self.req("GET", "/fleet")[0], 401)
+        self.assertEqual(self.req("GET", "/fleet", headers={"Authorization": "Bearer apitoken"})[0], 401)
+        st, fleet = self.get("/fleet")
+        self.assertEqual(st, 200)
+        self.assertEqual([m["target"] for m in fleet["machines"]], self.hub.hosts)       # in the machine list's order
+        nas = next(m for m in fleet["machines"] if m["target"] == "10.0.0.10")["snap"]
+        self.assertEqual((nas["hostname"], nas["gpus_expected"]), ("nas", 1))
+        with mock.patch.object(self.hub, "stale_after", -1):
+            stalled = self.get("/fleet")[1]["machines"][0]
+            self.assertIn("stalled", stalled["error"])
+            self.assertNotIn("snap", stalled)
+        # compressed for a browser that says it can take it
+        import gzip
+        st, h, raw = self.req("GET", "/fleet", headers={"Cookie": self.cookie, "Accept-Encoding": "gzip"})
+        self.assertEqual(h.get("Content-Encoding"), "gzip")
+        self.assertEqual(len(json.loads(gzip.decompress(raw))["machines"]), len(self.hub.hosts))
+        self.assertLess(len(raw), len(json.dumps(fleet)))
+        self.assertIsNone(self.req("GET", "/healthz", headers={"Accept-Encoding": "gzip"})[1].get("Content-Encoding"))   # small answers are left alone
+
+    def test_the_machine_limit(self):
+        hosts = self.get("/config")[1]["hosts"]
+        try:
+            with mock.patch.object(self.hub, "max_machines", len(hosts) + 2), mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+                st, cfg = self.post("/config", {"hosts": hosts + ["10.77.0.%d" % i for i in range(1, 6)]})
+                self.assertEqual(len(cfg["hosts"]), len(hosts) + 2)
+                self.assertEqual(cfg["max_machines"], len(hosts) + 2)
+        finally:
+            with mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+                self.post("/config", {"hosts": hosts})
+
     def test_https_only_takes_no_session_over_plain_http(self):
         form = {"Content-Type": "application/x-www-form-urlencoded"}
         with mock.patch.object(self.hub, "https_only", True):
@@ -1456,6 +1514,49 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(os.stat(self.hub.history_path).st_mode & 0o777, 0o600)
         # what a restarted hub loads is what was saved
         self.assertEqual(gw.LongHist(saved["10.0.0.30"]["long"]).dump(), saved["10.0.0.30"]["long"])
+
+
+class BigFleets(unittest.TestCase):
+    def test_simulated_rigs(self):
+        rigs = gw.demo_rigs(300)
+        self.assertEqual(len({t for t, _, _ in rigs}), 300)
+        for t, _, _ in rigs:
+            self.assertEqual(gw.norm_target(t), t)
+        self.assertEqual(gw.demo_rigs(0), [])
+        snap = gw.Demo("rig5").collect()
+        self.assertEqual(len(snap["gpus"]), 8)
+        self.assertEqual([g["fan"] for g in snap["gpus"]].count(0), 1)
+
+    def remote(self):
+        r = object.__new__(gw.Remote)             # no connection: only what a snapshot does to its state
+        r.hub, r.lock, r.hist, r.long = mock.Mock(stale_after=60), threading.Lock(), {}, gw.LongHist()
+        r.snap, r.err, r.energy_wh, r.energy_since, r.last_ts, r.gpus_max, r.gpus_full_at = None, None, 0.0, 0.0, 0.0, 0, 0.0
+        r.hub.hide_args = False
+        return r
+
+    def test_the_number_of_gpus_a_machine_should_have(self):
+        r = self.remote()
+        gpus = lambda n: {"gpus": [{"index": i, "util": 50} for i in range(n)]}
+        t0 = 1000000.0
+        with mock.patch("time.time", return_value=t0):
+            r._ingest(gpus(4))
+            self.assertEqual(r.view()[0]["gpus_expected"], 4)
+        with mock.patch("time.time", return_value=t0 + 30):
+            r._ingest(gpus(3))                                           # a card dropped out: four are still expected
+            self.assertEqual(r.view()[0]["gpus_expected"], 4)
+        with mock.patch("time.time", return_value=t0 + 86400 + 60):
+            r._ingest(gpus(3))                                           # a day later, three is how this machine is
+            self.assertEqual(r.view()[0]["gpus_expected"], 3)
+        with mock.patch("time.time", return_value=t0 + 86400 + 90):
+            r._ingest(gpus(6))                                           # more cards than before: expected at once
+            self.assertEqual(r.view()[0]["gpus_expected"], 6)
+            saved = r.dump()
+        self.assertEqual(saved["gpus_max"], 6)
+        r2 = self.remote()
+        r2.gpus_max, r2.gpus_full_at = int(gw.fnum(saved["gpus_max"])), gw.fnum(saved["gpus_full_at"])    # as Remote.__init__ reads them back
+        with mock.patch("time.time", return_value=t0 + 86400 + 120):
+            r2._ingest(gpus(5))
+            self.assertEqual(r2.view()[0]["gpus_expected"], 6)
 
 
 class InstalledCollector(unittest.TestCase):

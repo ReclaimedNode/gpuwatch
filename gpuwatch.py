@@ -24,6 +24,7 @@ Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API t
   /collector.py                  this file, for installing the collector on a machine (session or install code)
   /setup.sh                      scripts/gpuwatch-account.sh with this hub's key and checksum filled in (same)
   /logout-all            POST    sign every browser out
+  /fleet                         latest snapshot of every machine in one answer (what the dashboard polls)
   /proxy/<machine>/stats         latest snapshot of one machine
   /proxy/<machine>/history       last 15 minutes, one point per sample
   /proxy/<machine>/long          last 24 hours, one point per minute
@@ -35,6 +36,7 @@ Standard library only. Python 3.8+.
 import argparse
 import ast
 import base64
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -59,7 +61,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.7.2"
+VERSION = "2.8.0"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
 COLLECTOR_REV = 1
@@ -851,7 +853,8 @@ class Demo:
         snap = self._collect()
         t = time.time() - self.t0
         model, cores, threads, clk, clk_max, temp = self.CPUS.get(
-            self.mode, ("AMD EPYC 7543 32-Core Processor", 32, 64, 2800, 3700, 44))
+            self.mode, ("Intel(R) Celeron(R) G5905 CPU @ 3.50GHz", 2, 2, 3500, 3500, 40) if self.mode.startswith("rig")
+            else ("AMD EPYC 7543 32-Core Processor", 32, 64, 2800, 3700, 44))
         util = fnum(snap["host"].get("cpu")) or 0.0
         per = [round(max(0.0, min(100.0, util + 18 * math.sin(t / 3 + i * 1.3) + random.uniform(-4, 4)
                                    + (55 if i == int(t / 8) % threads else 0))), 1) for i in range(threads)]
@@ -870,8 +873,26 @@ class Demo:
                             mem_pressure="warning" if tight else "normal", mem_stall=None if apple else 0.0)
         return snap
 
+    def _rig(self, t, seed):
+        """A mining rig: eight cards flat out. Rig 3 has lost a card, rig 5 has a fan that stopped."""
+        rnd = random.Random(seed)
+        gpus, procs = [], []
+        for i in range(7 if seed == 3 and t > 20 else 8):        # the eighth card drops out after 20 seconds
+            temp = 58 + rnd.randint(0, 9) + int(2 * math.sin(t / 20 + i))
+            fan = 0 if (seed == 5 and i == 2) else 55 + rnd.randint(0, 25)
+            if fan == 0:
+                temp = 86
+            gpus.append({"index": i, "name": "NVIDIA GeForce RTX 3070", "util": 100, "mem_used": int(5.6 * GiB), "mem_total": 8 * GiB,
+                         "temp": temp, "power": 118 + rnd.randint(0, 8), "power_limit": 130, "fan": fan,
+                         "clock_gr": 1100, "clock_mem": 7900, "bus": "PCIe GEN 1@1x", "pcie_rx": 1.0, "pcie_tx": 0.0})
+            procs.append({"pid": 2200 + i, "user": "miner", "dev": i, "type": "Compute", "gpu_mem": int(5.5 * GiB), "cpu": 1.0,
+                          "host_mem": int(310 * MiB), "command": "t-rex"})
+        return {"kind": "nvidia", "host": {"cpu": 3.0, "mem_used": int(2.9 * GiB), "mem_total": int(7.7 * GiB)}, "gpus": gpus, "procs": procs}
+
     def _collect(self):
         t = time.time() - self.t0
+        if self.mode.startswith("rig"):
+            return self._rig(t, int(self.mode[3:] or 0))
         if self.mode == "nvidia1":
             util = max(0, min(100, 35 + 30 * math.sin(t / 7) + random.uniform(-6, 6)))
             return {"kind": "nvidia", "host": {"cpu": 4.0 + random.uniform(-1, 1), "mem_used": int(14.2 * GiB), "mem_total": int(125.8 * GiB)},
@@ -1608,6 +1629,8 @@ class Services:
 
 
 def demo_services(mode):
+    if mode.startswith("rig"):
+        return []
     if mode == "nvidia1":
         t = time.time()
         return [{"kind": "vllm", "name": "vLLM", "port": 8000, "models": ["qwen3.8-27b"], "running": 1, "queued": 0,
@@ -1865,6 +1888,11 @@ DEMO_FLEET = [  # target, hostname, demo mode
 ]
 
 
+def demo_rigs(n):
+    """GPUWATCH_DEMO_RIGS=n adds n simulated mining rigs to the demo fleet: [(target, hostname, demo mode)]."""
+    return [("10.9.%d.%d" % (i // 250, 1 + i % 250), "rig-%03d" % (i + 1), "rig%d" % (i + 1)) for i in range(max(0, min(1000, n)))]
+
+
 class Remote:
     """One persistent SSH session that runs the collector remotely and streams JSON lines back."""
 
@@ -1877,6 +1905,10 @@ class Remote:
         self.long = LongHist(saved.get("long"))
         self.energy_wh = fnum(saved.get("energy_wh")) or 0.0          # GPU energy since energy_since
         self.energy_since = fnum(saved.get("energy_since")) or time.time()
+        # the most GPUs this machine has shown, and when it last showed that many: fewer than that is a card that
+        # dropped out. After a day with fewer, that is taken as how the machine is now.
+        self.gpus_max = int(fnum(saved.get("gpus_max")) or 0)
+        self.gpus_full_at = fnum(saved.get("gpus_full_at")) or time.time()
         self.last_ts = 0.0
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -1909,6 +1941,10 @@ class Remote:
                 self.energy_wh += sum(pows) * min(now - self.last_ts, 5.0) / 3600.0
             self.last_ts = now
             self.snap, self.err = snap, None
+            if len(gpus) >= self.gpus_max:
+                self.gpus_max, self.gpus_full_at = len(gpus), now
+            elif now - self.gpus_full_at > 86400:
+                self.gpus_max, self.gpus_full_at = len(gpus), now
             cpu = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else None
             record_hist(self.hist, gpus, now)
             record_cpu(self.hist, cpu, now)
@@ -1927,11 +1963,13 @@ class Remote:
             age = time.time() - self.last_ts
             if age > self.hub.stale_after:
                 return None, "stalled: no data for %d s, reconnecting" % age
-            return dict(self.snap, energy_wh=round(self.energy_wh, 3), energy_since=self.energy_since), None
+            return dict(self.snap, energy_wh=round(self.energy_wh, 3), energy_since=self.energy_since,
+                        gpus_expected=self.gpus_max), None
 
     def dump(self):
         with self.lock:
-            return {"energy_wh": round(self.energy_wh, 3), "energy_since": self.energy_since, "long": self.long.dump()}
+            return {"energy_wh": round(self.energy_wh, 3), "energy_since": self.energy_since, "long": self.long.dump(),
+                    "gpus_max": self.gpus_max, "gpus_full_at": self.gpus_full_at}
 
     def _demo(self, name, mode):
         src = Demo(mode)
@@ -1945,7 +1983,7 @@ class Remote:
 
     def _run(self):
         if self.hub.demo_fleet:
-            for target, name, mode in DEMO_FLEET:
+            for target, name, mode in DEMO_FLEET + demo_rigs(self.hub.demo_rig_count):
                 if target == self.target:
                     return self._demo(name, mode)
         backoff = 3
@@ -2058,6 +2096,9 @@ class Hub:
         self.hostname = args.name or "gpuwatch-hub"
         self.hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
+        self.demo_rig_count = int(_env_float("GPUWATCH_DEMO_RIGS", 0)) if self.demo_fleet else 0
+        # each machine costs the hub an ssh process and two threads: see pids_limit in compose.yaml before raising this
+        self.max_machines = int(min(1024, max(1, _env_float("GPUWATCH_MAX_MACHINES", 64))))
         self.auth = Auth(data)
         self.config_path = os.path.join(data, "hosts.json")
         self.history_path = os.path.join(data, "history.json")
@@ -2087,7 +2128,7 @@ class Hub:
         except Exception:
             hosts = (args.hosts or os.environ.get("GPUWATCH_HOSTS", "")).split(",")
             if self.demo_fleet and not any(h.strip() for h in hosts):
-                hosts = [t for t, _, _ in DEMO_FLEET]
+                hosts = [t for t, _, _ in DEMO_FLEET + demo_rigs(self.demo_rig_count)]
         self.hosts = []
         self._apply([h for h in (norm_target(x) for x in hosts) if h])
         self.saved = {}
@@ -2136,7 +2177,7 @@ class Hub:
             h = norm_target(str(h))
             if h and h not in clean:
                 clean.append(h)
-        self._apply(clean[:64])
+        self._apply(clean[:self.max_machines])
         if pins is not None:
             new = {}
             for t, lst in pins.items():
@@ -2212,7 +2253,7 @@ class Hub:
                 "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
                 "install_code": self.install_code(), "two_step": bool(self.auth.totp_secret),
                 "setup_sha256": self.setup_sha256, "session_days": round(self.auth.session_days, 2),
-                "collector_rev": COLLECTOR_REV,
+                "collector_rev": COLLECTOR_REV, "max_machines": self.max_machines,
                 "https_only": self.https_only, "hide_args": self.hide_args,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
@@ -2221,6 +2262,11 @@ class Hub:
         with self.lock:
             remotes = [(t, self.remotes[t]) for t in self.hosts if t in self.remotes]
         return [(t,) + r.view() for t, r in remotes]
+
+    def fleet(self):
+        """Every machine's latest snapshot (or why there is none), in the machine list's order."""
+        return {"machines": [{"target": t, "snap": snap} if snap else {"target": t, "error": err or "connecting"}
+                             for t, snap, err in self.snapshots()]}
 
     def proxy(self, target, sub):
         r = self.remotes.get(norm_target(target))
@@ -2465,6 +2511,9 @@ class Alerts:
     CRITICAL = 10                   # critical memory pressure: the system is about to stop programs
     WARNING = 120                   # memory pressure at warning level
     HOT = 60                        # GPU at or over the temperature limit
+    LOST = 60                       # a GPU missing from the machine's report
+    FAN = 60                        # a fan standing still on a hot card
+    FAN_HOT = 70                    # below this a still fan is normal (cards stop their fans when idle)
     COOLER = 5                      # degrees under the limit before it counts as cooled down
 
     @classmethod
@@ -2485,6 +2534,9 @@ class Alerts:
         self.click = click if re.match(r"^https?://", click) else ""
         self.offline = max(30.0, _env_float("GPUWATCH_ALERT_OFFLINE_SECONDS", 120))
         self.hot = _env_float("GPUWATCH_ALERT_GPU_TEMP", 85)              # 0 = off
+        off = lambda name: env(name, "1").strip().lower() in ("0", "false", "no", "off")
+        self.gpu_lost = not off("GPUWATCH_ALERT_GPU_LOST")                # a card that stopped reporting
+        self.fan_stopped = not off("GPUWATCH_ALERT_FAN")                  # a fan at 0 % on a card that is hot
         self.state, self.names = {}, {}
         self.queue = deque(maxlen=20)     # messages that could not be sent yet
         self.retry_at, self.sent = 0.0, None
@@ -2588,6 +2640,22 @@ class Alerts:
                     out.append((True, "%s: GPU at %d°C" % (name, round(t)), "%s has been at %d°C or more for a minute." % (which, round(self.hot)), "fire"))
                 elif ch == "off":
                     out.append((False, "%s: GPU cooled down" % name, "The hottest GPU is at %d°C." % round(t), "white_check_mark"))
+            gpus = _dicts(snap.get("gpus"))
+            want = fnum(snap.get("gpus_expected"))
+            if self.gpu_lost and want:
+                ch = self._changed((target, "lost"), len(gpus) < want, len(gpus) >= want, now, self.LOST, self.CLEAR)
+                if ch == "on":
+                    out.append((True, "%s lost a GPU" % name, "%d of %d GPUs are reporting." % (len(gpus), want), "x"))
+                elif ch == "off":
+                    out.append((False, "%s has all its GPUs again" % name, "%d GPUs are reporting." % len(gpus), "white_check_mark"))
+            if self.fan_stopped:
+                still = [g.get("index") for g in gpus if fnum(g.get("fan")) == 0 and (fnum(g.get("temp")) or 0) >= self.FAN_HOT]
+                ch = self._changed((target, "fan"), bool(still), not still, now, self.FAN, self.CLEAR)
+                if ch == "on":
+                    out.append((True, "%s: a GPU fan has stopped" % name, "GPU %s is at %d°C or more with its fan at 0%%." % (
+                        ", ".join(str(i) for i in still[:8]), self.FAN_HOT), "warning"))
+                elif ch == "off":
+                    out.append((False, "%s: GPU fans are turning again" % name, "No hot card has a stopped fan.", "white_check_mark"))
         self.state = {k: v for k, v in self.state.items() if k[0] in seen}      # forget removed machines
         self.names = {k: v for k, v in self.names.items() if k in seen}
         return out
@@ -3024,6 +3092,7 @@ def summary_one(target, snap, err):
     wh = fnum(snap.get("energy_wh"))
     return {
         "target": target, "name": snap.get("hostname"), "status": "online", "gpus": len(gpus),
+        "gpus_missing": max(0, int(fnum(snap.get("gpus_expected")) or 0) - len(gpus)),
         "gpu_util": round(sum(utils) / len(utils)) if utils else None,
         "gpu_util_max": round(max(utils)) if utils else None,
         "mem_used_gb": round(used / GiB, 1), "mem_total_gb": round(tot / GiB, 1),
@@ -3090,6 +3159,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        squeeze = (len(data) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "")
+                   and ctype.split(";")[0] in ("application/json", "text/plain", "text/html"))
+        if squeeze:                              # a big fleet's snapshots shrink to about a tenth
+            data = gzip.compress(data, 5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
@@ -3099,6 +3172,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if squeeze:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if ctype.startswith("text/html"):
             self.send_header("Content-Security-Policy", self.CSP % self.script_src())
         if self._https():
@@ -3196,6 +3272,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "dashboard.html not found next to gpuwatch.py"})
         elif path == "/config":
             self._send(200, a.config())
+        elif path == "/fleet":
+            self._send(200, a.fleet())
         elif path.startswith("/proxy/"):
             target, _, sub = path[len("/proxy/"):].rpartition("/")
             if sub not in ("stats", "history", "long"):

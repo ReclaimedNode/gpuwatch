@@ -17,6 +17,7 @@ services:
       GPUWATCH_HTTPS_ONLY: ${GPUWATCH_HTTPS_ONLY:-}      # optional: 1 = sign-in and sessions only through your HTTPS reverse proxy
       GPUWATCH_HIDE_ARGS: ${GPUWATCH_HIDE_ARGS:-}        # optional: 1 = show programs without their arguments
       GPUWATCH_DEMO_FLEET: ${GPUWATCH_DEMO_FLEET:-}      # set to 1 to try it with fake machines
+      GPUWATCH_MAX_MACHINES: ${GPUWATCH_MAX_MACHINES:-}  # default 64; a large fleet also needs mem_limit and pids_limit below raised (README: Large fleets)
       GPUWATCH_MQTT_HOST: ${GPUWATCH_MQTT_HOST:-}        # optional: MQTT broker for Home Assistant (README: Home Assistant)
       GPUWATCH_MQTT_USER: ${GPUWATCH_MQTT_USER:-}
       GPUWATCH_MQTT_PASSWORD: ${GPUWATCH_MQTT_PASSWORD:-}
@@ -33,4 +34,4 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
-    pids_limit: 256
+    pids_limit: 512

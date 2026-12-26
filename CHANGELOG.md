@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.8.0
+
+For people with many machines. Nothing changes for a small fleet, and the collector is unchanged: locked machines need no update.
+
+### Added
+- **Table view**: one row per machine with GPUs reporting, load, memory, hottest card, fan range, power and what needs attention. Columns sort, `problems only` hides the healthy machines, and a row opens the machine's detail window. It is the default above 20 machines.
+- **Ordering from the table, and pages of cards**: drag table rows into the order you want, or sort and press `Keep this order`; the cards follow it. Above 10 machines the card view is paged (20 per page unless you pick another size), with the controls at the bottom.
+- **Adding machines from a range**: `192.168.1.10-40`, with a user and port if needed.
+- **A missing GPU is noticed.** The hub remembers how many GPUs each machine has had; when fewer report, the card and table show `7 of 8` and an alert goes out after a minute (`GPUWATCH_ALERT_GPU_LOST=0` turns it off). After a day the lower count is taken as normal.
+- **A stopped fan is noticed**: fan at 0% on a card at 70°C or more, alerted after a minute (`GPUWATCH_ALERT_FAN=0` turns it off).
+- `GPUWATCH_MAX_MACHINES` (default 64, up to 1024), `GET /fleet` (every machine in one answer), and `GPUWATCH_DEMO_RIGS` for trying the table with simulated rigs.
+
+### Changed
+- The dashboard makes one request a second for the whole fleet instead of one per machine, and the hub compresses large answers. A machine's history is fetched when its card or window is opened, not for every machine at page load.
+- Up to 32 GPUs per machine are shown (was 16).
+- `compose.yaml`: `pids_limit` 256 → 512, so 64 machines fit with room to spare.
+
 ## 2.7.2
 
 ### Changed
