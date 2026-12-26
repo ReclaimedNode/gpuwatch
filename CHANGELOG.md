@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.2
+
+### Changed
+- **Each card says on its right, under "online", whether the machine's collector is current**: `Collector current` in green or `Collector needs updating` in red (hover for what to do). It replaces the chip that only appeared when a collector was behind. The demo fleet has one machine in each state.
+
 ## 2.7.1
 
 ### Fixed

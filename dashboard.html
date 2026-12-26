@@ -84,6 +84,7 @@
   .kv .k{color:var(--dim);display:inline-block;width:4.5ch}
   .kv .tl{display:inline-block;vertical-align:top;white-space:normal;max-width:calc(100% - 4.5ch)}
   .hh .st{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hh .st .col{display:block;font-size:11px;white-space:normal;line-height:1.25}
   .hh .acts{display:flex;gap:4px;justify-content:flex-end;align-items:center}
   .hh .op{cursor:pointer;color:var(--cyan);font-size:16px;line-height:1;padding:3px 5px;border-radius:5px;border:1px solid #2b3a44}
   .hh .op:hover{background:#17303a}
@@ -660,8 +661,14 @@
     e.sec.classList.toggle('off', !d.ok && !waiting);
     e.sec.classList.toggle('wait', waiting);
     const j = d.j;
+    // under "online": whether the collector on the machine is the one this hub would send. Only a locked machine
+    // keeps its own copy, so only that can fall behind; elsewhere the hub sends its own every time.
+    const behind = j && j.installed && j.rev !== S.collectorRev;
+    const col = !j ? '' : behind
+      ? `<span class="col r" title="The collector installed on this machine (from v${esc(j.version)}) is older than this hub's. It keeps working; run the command from Manage machines on the machine again to update it.">Collector needs updating</span>`
+      : `<span class="col g" title="${j.installed ? 'The collector installed on this machine is the one this hub would send.' : 'The hub sends its own collector to this machine every time it connects.'}">Collector current</span>`;
     e.st.innerHTML = d.ok
-      ? `<span class="g">●</span> online <span class="d">${Math.round(d.ms)} ms</span>`
+      ? `<span class="g">●</span> online <span class="d">${Math.round(d.ms)} ms</span>${col}`
       : waiting ? `<span class="y">● connecting…</span>`
       : `<span class="r">● ${esc(d.err || 'offline')}</span>` + (d.lastOk ? `<br><span class="d">last seen ${new Date(d.lastOk).toLocaleTimeString()}</span>` : '');
     e.st.title = d.ok ? '' : (d.err || '');
@@ -792,8 +799,6 @@
       const sz = p ? (p.gpu_mem != null ? p.gpu_mem : p.host_mem) : 0;
       if (p && sz > 1073741824) out.push(`<span class="chip proc" title="${esc(p.command)}"><b>process</b>${esc(shortCmd(p.command))} <i>· ${gi1(sz)}</i></span>`);
     }
-    if (j.installed && S.collectorRev && j.rev !== S.collectorRev)
-      out.unshift(`<span class="chip warn" title="The collector installed on this machine is older than the one this hub would send. It keeps working; run the command from Manage machines on it again to update."><span class="dot"></span><b>collector v${esc(j.version)}</b>update it (hub is v${esc(S.version)})</span>`);
     if (ho.pressure === 'warning' || ho.pressure === 'critical')
       out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
