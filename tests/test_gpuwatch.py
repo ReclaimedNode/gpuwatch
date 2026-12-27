@@ -1,5 +1,6 @@
 """Unit tests for gpuwatch. Standard library only:  python3 -m unittest discover -s tests -v"""
 import argparse
+import base64
 import http.client
 import http.server
 import json
@@ -1402,6 +1403,21 @@ class HubHttp(unittest.TestCase):
         finally:
             os.remove(f.name)
 
+    def test_the_update_button(self):
+        hosts = self.get("/config")[1]["hosts"]
+        old = next(m["target"] for m in self.get("/fleet")[1]["machines"] if m["snap"]["rev"] != gw.COLLECTOR_REV)
+        self.assertEqual(self.req("POST", "/update", body=json.dumps({"targets": hosts}), headers={"Content-Type": "application/json", "X-Gpuwatch": "1"})[0], 403)
+        self.assertEqual(self.post("/update", {"targets": hosts}, Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.post("/update", {"targets": hosts})[1]["started"], 0)       # no signed collector in this build
+        self.assertEqual(self.post("/update", {"targets": "x"})[0], 400)
+        with mock.patch.object(self.hub, "signed", {"rev": gw.COLLECTOR_REV, "code": "", "sig": ""}), mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+            self.assertEqual(self.post("/update", {"targets": hosts})[1]["started"], 1)   # only the one that is behind
+            end = time.time() + 10
+            snap = lambda: next(m["snap"] for m in self.get("/fleet")[1]["machines"] if m["target"] == old)
+            while time.time() < end and snap()["rev"] != gw.COLLECTOR_REV:
+                time.sleep(0.2)
+            self.assertEqual((snap()["rev"], snap()["update"]), (gw.COLLECTOR_REV, None))
+
     def test_security_events_are_logged_and_sent(self):
         got = []
 
@@ -1604,7 +1620,7 @@ class BigFleets(unittest.TestCase):
         r = object.__new__(gw.Remote)             # no connection: only what a snapshot does to its state
         r.hub, r.lock, r.hist, r.long = mock.Mock(stale_after=60), threading.Lock(), {}, gw.LongHist()
         r.snap, r.err, r.energy_wh, r.energy_since, r.last_ts, r.gpus_max, r.gpus_full_at = None, None, 0.0, 0.0, 0.0, 0, 0.0
-        r.hub.hide_args = False
+        r.hub.hide_args, r.hub.signed, r.update = False, None, None
         return r
 
     def test_the_number_of_gpus_a_machine_should_have(self):
@@ -1665,6 +1681,148 @@ class InstalledCollector(unittest.TestCase):
                     os.remove(marker)
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class SignedUpdates(unittest.TestCase):
+    """A locked machine's own checks, with real keys and signatures."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        with open(gw.__file__) as f:
+            cls.code = f.read()
+        for k in ("release", "other"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(cls.dir, k)], check=True)
+        with open(os.path.join(cls.dir, "release.pub")) as f:
+            cls.pub = f.read().strip()
+        cls.newer = cls.at(gw.COLLECTOR_REV + 1)
+        cls.sig = cls.sign(cls.newer)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    @classmethod
+    def at(cls, rev):
+        return cls.code.replace("COLLECTOR_REV = %d\n" % gw.COLLECTOR_REV, "COLLECTOR_REV = %d\n" % rev, 1).encode()
+
+    @classmethod
+    def sign(cls, code, key="release", ns=gw.SIGN_NAMESPACE):
+        r = subprocess.run(["ssh-keygen", "-Y", "sign", "-q", "-n", ns, "-f", os.path.join(cls.dir, key)], input=code, stdout=subprocess.PIPE, check=True)
+        return r.stdout.decode()
+
+    def machine(self, signers=True):
+        d = tempfile.mkdtemp(dir=self.dir)
+        me = os.path.join(d, "gpuwatch.py")
+        with open(me, "w") as f:
+            f.write(self.code)
+        if signers:
+            with open(os.path.join(d, "update-key"), "w") as f:
+                f.write(gw.signers_line(self.pub))
+        return me, os.path.join(d, "update-key")
+
+    def installed_rev(self, me):
+        with open(me) as f:
+            return gw.rev_of(f.read())
+
+    def test_a_signed_newer_collector_is_installed(self):
+        me, signers = self.machine()
+        self.assertEqual(gw.apply_update(self.newer, self.sig, me, signers), (gw.COLLECTOR_REV + 1, None))
+        self.assertEqual(self.installed_rev(me), gw.COLLECTOR_REV + 1)
+        self.assertEqual(self.installed_rev(me + ".old"), gw.COLLECTOR_REV)
+        self.assertEqual(os.stat(me).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(me))), ["gpuwatch.py", "gpuwatch.py.old", "update-key"])
+
+    def test_everything_else_is_refused(self):
+        older, same = self.at(gw.COLLECTOR_REV - 1), self.at(gw.COLLECTOR_REV)
+        broken = b"COLLECTOR_REV = 99\nraise SystemExit(1)\n"
+        lying = self.at(gw.COLLECTOR_REV + 2).replace(b'"kind": "nvidia"', b'"kind": "x"')      # changed after signing
+        for what, code, sig, why in (
+                ("changed code", self.newer + b"\n", self.sig, "signature"), ("another file's signature", lying, self.sig, "signature"),
+                ("another key", self.newer, self.sign(self.newer, "other"), "signature"),
+                ("signed for something else", self.newer, self.sign(self.newer, ns="git"), "signature"),
+                ("no signature", self.newer, "", "signature"), ("nothing", b"", self.sig, "damaged"),
+                ("an older release", older, self.sign(older), "not newer"), ("the same release", same, self.sign(same), "not newer"),
+                ("one that does not run", broken, self.sign(broken), "did not work")):
+            me, signers = self.machine()
+            rev, err = gw.apply_update(code, sig, me, signers)
+            self.assertIsNone(rev, what)
+            self.assertIn(why, err, what)
+            self.assertEqual(self.installed_rev(me), gw.COLLECTOR_REV, what)
+            self.assertFalse(os.path.exists(me + ".new"), what)
+        me, signers = self.machine(signers=False)                                  # not set up for it: not even a good one
+        self.assertIn("does not accept", gw.apply_update(self.newer, self.sig, me, signers)[1])
+        self.assertEqual(self.installed_rev(me), gw.COLLECTOR_REV)
+
+    def test_the_account_script_keeps_the_key_line_whole(self):
+        with open(os.path.join(os.path.dirname(gw.__file__), "scripts", "gpuwatch-account.sh")) as f:
+            text = f.read().replace("__SIGNERS__", gw.signers_line(self.pub).strip())
+        lines = "\n".join(l for l in text.splitlines() if l.startswith("SIGNERS="))
+        out = subprocess.run(["bash", "-c", lines + "\nprintf '%s\\n' \"$SIGNERS\""], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        self.assertEqual(out, gw.signers_line(self.pub))
+
+    def test_the_message_is_read_as_data(self):
+        line = "UPDATE_JSON = %r\n" % json.dumps({"code": base64.b64encode(b"x").decode(), "sig": "s"})
+        self.assertEqual(gw.update_from(self.code + "\n" + line), (b"x", "s"))
+        self.assertIsNone(gw.update_from(self.code))                              # the collector's own source is not mistaken for one
+        for bad in ("UPDATE_JSON = __import__('os').system('id')", "UPDATE_JSON = '[]'", "UPDATE_JSON = 'x"):
+            self.assertEqual(gw.update_from(bad), (b"", ""))
+
+    def test_from_the_hub_to_the_machine(self):
+        """The hub's real session code against a real installed collector; only ssh itself is replaced."""
+        for signers, want in ((True, gw.COLLECTOR_REV + 1), (False, gw.COLLECTOR_REV)):
+            me, _ = self.machine(signers)
+            bindir = tempfile.mkdtemp(dir=self.dir)
+            with open(os.path.join(bindir, "ssh"), "w") as f:
+                f.write("#!/bin/sh\nexec %s %s --stream --installed --interval 0.2\n" % (sys.executable, me))
+            os.chmod(os.path.join(bindir, "ssh"), 0o755)
+            hub = gw.Hub.__new__(gw.Hub)
+            hub.demo_fleet, hub.ssh_user, hub.interval, hub.remote_args, hub.script, hub.pins = False, "u", 1.0, "", self.code, {}
+            hub.key = hub.known_hosts = "/dev/null"
+            hub.hide_args, hub.stale_after = False, 60
+            hub.lock, hub.update_lock, hub.hosts = threading.Lock(), threading.Lock(), ["10.0.0.9"]
+            hub.signed = {"rev": gw.COLLECTOR_REV + 1, "code": base64.b64encode(self.newer).decode(), "sig": self.sig}
+            hub.child_env = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"])
+            with mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+                r = gw.Remote(hub, "10.0.0.9")
+                hub.remotes = {"10.0.0.9": r}
+                try:
+                    def wait(ok):
+                        end = time.time() + 40
+                        while time.time() < end and not ok():
+                            time.sleep(0.1)
+                        self.assertTrue(ok())
+                    wait(lambda: r.view()[0])
+                    self.assertEqual(r.view()[0]["can_update"], signers)
+                    self.assertEqual(hub.update_collectors({"10.0.0.9", "10.9.9.9"}), 1 if signers else 0)
+                    if signers:
+                        self.assertEqual(hub.update_collectors({"10.0.0.9"}), 0)              # already on its way
+                        wait(lambda: (r.view()[0] or {}).get("rev") == want)
+                        self.assertEqual((r.view()[0]["can_update"], r.view()[0]["update"]), (False, None))
+                finally:
+                    r.close()
+            self.assertEqual(self.installed_rev(me), want)
+
+    def test_the_hub_only_uses_a_signed_collector_that_checks_out(self):
+        app = tempfile.mkdtemp(dir=self.dir)
+        os.mkdir(os.path.join(app, "signed"))
+        same = self.at(gw.COLLECTOR_REV)
+
+        def load(code, sig, key):
+            with open(os.path.join(app, "signed", "collector.py"), "wb") as f:
+                f.write(code)
+            with open(os.path.join(app, "signed", "collector.py.sig"), "w") as f:
+                f.write(sig)
+            with mock.patch.object(gw, "HERE", app), mock.patch.object(gw, "RELEASE_KEY", key), mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+                return gw.Hub._signed_collector(None)
+        got = load(same, self.sign(same), self.pub)
+        self.assertEqual((got["rev"], base64.b64decode(got["code"])), (gw.COLLECTOR_REV, same))
+        self.assertIsNone(load(same, self.sign(same, "other"), self.pub))
+        self.assertIsNone(load(same, self.sign(same), ""))
+        self.assertIsNone(load(self.newer, self.sig, self.pub))                    # of another revision than this hub's
+        with mock.patch.object(gw, "HERE", self.dir):
+            self.assertIsNone(gw.Hub._signed_collector(None))                      # an image without one
 
 
 class ServerLimits(unittest.TestCase):

@@ -7,9 +7,11 @@
 #   sudo bash gpuwatch-account.sh install --origin <hub address> --code <download code> [--same-host]
 #       create the account the hub signs in as, put the collector in its home (downloaded from the hub and
 #       checked against the hub's checksum) and authorize the hub's key to start that collector and nothing else
-#   sudo bash gpuwatch-account.sh update --origin <hub address> --code <download code> [--account <name>]
+#   sudo bash gpuwatch-account.sh update --origin <hub address> --code <download code> [--account <name>] [--signed-updates]
 #       after a gpuwatch update: replace the collector on a machine that already has it, and nothing else (no
-#       account, key or sudo rule is touched). The dashboard makes one command that does this on every machine
+#       account, SSH key or sudo rule is touched). The dashboard makes one command that does this on every machine
+#       --signed-updates (also for install): from now on this machine takes a newer collector from the hub by itself,
+#       but only one signed with the gpuwatch release key. Undo: delete .gpuwatch/update-key in the account's home
 #   sudo bash gpuwatch-account.sh cleanup
 #       once the hub signs in with the new account: take the hub's key away from every other account on this
 #       machine (and, on a Mac, the old powermetrics rule)
@@ -23,6 +25,9 @@ ACCOUNT="${GPUW_ACCOUNT:-__ACCOUNT__}"
 HUB_IP="${GPUW_HUB_IP-__HUB_IP__}"
 PUBKEY="${GPUW_PUBKEY:-__PUBKEY__}"
 SHA256="${GPUW_SHA256:-__SHA256__}"
+SIGNERS='__SIGNERS__'                # the release key, as an ssh-keygen "allowed signers" line (it has " in it)
+SIGNERS="${GPUW_SIGNERS:-$SIGNERS}"
+SIGNED=""
 ORIGIN="${GPUW_ORIGIN:-}"            # the hub's address as this machine reaches it, e.g. https://gpuwatch.example
 CODE="${GPUW_CODE:-}"                # the short-lived download code from the dashboard
 SAME_HOST="${GPUW_SAME_HOST:-}"      # 1 on the machine the hub itself runs on (Docker connects from 172.16.0.0/12)
@@ -33,6 +38,7 @@ while [ $# -gt 0 ]; do
     --code) CODE="${2:-}"; shift 2 ;;
     --account) ACCOUNT="${2:-}"; shift 2 ;;
     --same-host) SAME_HOST=1; shift ;;
+    --signed-updates) SIGNED=1; shift ;;
     *) echo "gpuwatch-account: unknown option $1" >&2; exit 1 ;;
   esac
 done
@@ -86,6 +92,15 @@ put_collector() {        # $1: the checked file, $2: the account's home
     || die "could not write the collector in $2/.gpuwatch"
 }
 
+accept_signed() {        # $1: the account's home
+  [ -n "$SIGNED" ] || return 0
+  [ -n "$SIGNERS" ] || die "this hub has no release key, so there are no signed updates"
+  command -v ssh-keygen >/dev/null || die "signed updates need ssh-keygen (OpenSSH 8.1 or newer) on this machine"
+  printf '%s\n' "$SIGNERS" | (cd / && sudo -u "$ACCOUNT" -H sh -c 'umask 077 && cat > "$1/.gpuwatch/update-key.new" && mv -f "$1/.gpuwatch/update-key.new" "$1/.gpuwatch/update-key"' sh "$1") \
+    || die "could not write $1/.gpuwatch/update-key"
+  say "this machine now accepts signed updates from the hub"
+}
+
 restart_collector() {    # a collector that is running keeps its old code; the hub starts the new one within seconds
   pkill -u "$ACCOUNT" -f 'gpuwatch\.py --stream --installed' 2>/dev/null || true
 }
@@ -94,9 +109,9 @@ update_collector() {
   local h tmp; have || die "there is no account $ACCOUNT on this machine"
   h="$(home_of "$ACCOUNT")"
   [ -f "$h/.gpuwatch/gpuwatch.py" ] || die "$ACCOUNT has no collector on this machine: run install first"
-  if [ "$(sha_of "$h/.gpuwatch/gpuwatch.py")" = "$SHA256" ]; then say "the collector is already the hub's"; restart_collector; return; fi
+  if [ "$(sha_of "$h/.gpuwatch/gpuwatch.py")" = "$SHA256" ]; then say "the collector is already the hub's"; accept_signed "$h"; restart_collector; return; fi
   tmp="$(mktemp)"; download_collector "$tmp"; put_collector "$tmp" "$h"; rm -f "$tmp"
-  self_test; restart_collector
+  self_test; accept_signed "$h"; restart_collector
   say "collector updated"
 }
 
@@ -148,7 +163,7 @@ others_with_key() {   # authorized_keys files of other accounts that still hold 
 case "$MODE" in
   install)
     echo "gpuwatch: dedicated account on $(hostname)"
-    create_account; install_collector; self_test; restart_collector
+    create_account; install_collector; self_test; accept_signed "$(home_of "$ACCOUNT")"; restart_collector
     say "done. If another account here still holds the hub's key, it keeps it until you run: sudo bash $0 cleanup"
     ;;
   update)
@@ -172,6 +187,7 @@ case "$MODE" in
     echo "gpuwatch on $(hostname):"
     if have; then h="$(home_of "$ACCOUNT")"; say "account $ACCOUNT: yes, home $h"
       if [ -f "$h/.gpuwatch/gpuwatch.py" ]; then [ "$(sha_of "$h/.gpuwatch/gpuwatch.py")" = "$SHA256" ] && say "collector: installed, matches the hub" || say "collector: installed, but NOT the hub's version"; else say "collector: not installed"; fi
+      [ -f "$h/.gpuwatch/update-key" ] && say "signed updates from the hub: accepted" || say "signed updates from the hub: not accepted"
       grep -q 'gpuwatch-hub$' "$h/.ssh/authorized_keys" 2>/dev/null && say "hub key for $ACCOUNT: yes" || say "hub key for $ACCOUNT: no"
     else say "account $ACCOUNT: no"; fi
     o="$(others_with_key)"; [ -n "$o" ] && say "other accounts still holding the hub's key: $(echo $o)" || say "other accounts holding the hub's key: none"

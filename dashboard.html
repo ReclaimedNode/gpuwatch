@@ -277,10 +277,13 @@
   <div class="row"><button id="copyCmd">Copy command</button><button id="copyKey">Copy key</button><span id="copied" class="g"></span></div>
   <div id="updBox" hidden>
     <div><span class="c">Update all collectors</span> <span class="d" id="updInfo"></span></div>
+    <div class="row" id="updBtnRow" hidden><button id="updBtn"></button><span class="d" id="updBtnInfo"></span></div>
     <div id="updForm" hidden>
+      <div class="d" id="updWhy"></div>
       <div class="row"><span class="d">your own login on the machines</span> <input id="updUser" class="pinname" placeholder="e.g. admin" autocomplete="off" spellcheck="false" aria-label="your own login on the machines"> <button id="copyUpd">Copy command</button><span id="copiedUpd" class="g"></span></div>
+      <div class="row" id="signedRow" hidden><label><input type="checkbox" id="signedMode"> <span class="c">Signed updates</span> <span class="d">— the last time you need this command: from then on these machines take a newer collector from the hub, from a button here, but only one signed with the gpuwatch release key. A hub that was taken over can't make them run anything else.</span></label></div>
       <pre id="updCmd"></pre>
-      <div class="d">Paste it once on a computer that can SSH to the machines as that login, such as your Mac. It visits them one after the other, replaces only the collector (checked against this hub's SHA-256) and lists any machine it could not update. A machine may ask for your password. The hub can't do this for you, on purpose: its key may start the collector on a locked machine, not replace it. The command works for up to an hour; reload this page for a fresh one.</div>
+      <div class="d">Paste it once on a computer that can SSH to the machines as that login, such as your Mac. It visits them one after the other, replaces only the collector (checked against this hub's SHA-256) and lists any machine it could not update. A machine may ask for your password. The command works for up to an hour; reload this page for a fresh one.</div>
     </div>
   </div>
   <div class="d">Macs: turn on System Settings → General → Sharing → Remote Login. Optional, for GPU clock/power on Macs (allows only this exact command):</div>
@@ -403,6 +406,7 @@
       util: numOr(c.util) == null ? numOr(h.cpu) : numOr(c.util), clock: numOr(c.clock), clock_max: numOr(c.clock_max),
       temp: numOr(c.temp), per_core: (Array.isArray(c.per_core) ? c.per_core : []).slice(0, 1024).map(numOr),
       load: (Array.isArray(c.load) ? c.load : []).slice(0, 3).map(numOr)};
+    o.signed_updates = j.signed_updates === true; o.can_update = j.can_update === true; o.update = j.update == null ? null : strOr(j.update, 200);
     o.gpus_expected = Number.isInteger(j.gpus_expected) && j.gpus_expected > 0 && j.gpus_expected <= 64 ? j.gpus_expected : null;
     o.gpus = (Array.isArray(j.gpus) ? j.gpus : []).slice(0, 32).map((g, i) => {
       g = g || {};
@@ -495,7 +499,7 @@
       // against the hub's checksum before it runs with sudo
       const f = '/tmp/gpuwatch-account.sh', auth = `-H "Authorization: Bearer ${S.installCode}"`;
       document.getElementById('authCmd').textContent =
-        `curl -fsS ${auth} ${location.origin}/setup.sh -o ${f} && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ${f} ${S.setupSha} && sudo bash ${f} install --origin ${location.origin} --code ${S.installCode}${local ? ' --same-host' : ''}`;
+        `curl -fsS ${auth} ${location.origin}/setup.sh -o ${f} && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ${f} ${S.setupSha} && sudo bash ${f} install --origin ${location.origin} --code ${S.installCode}${local ? ' --same-host' : ''}${S.signers && document.getElementById('signedMode').checked ? ' --signed-updates' : ''}`;
       document.getElementById('authHelp').textContent = `Run on each machine, from an account that may use sudo. It creates the account ${S.sshUser} (if it is not there yet), installs the collector in its home and authorizes the hub's key to start that collector and nothing else. The download code in the command stops working within the hour. Afterwards, "sudo bash ${f} cleanup" takes the hub's key away from any other account on that machine.`;
       return;
     }
@@ -505,7 +509,8 @@
     const key = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && sed -i.bak '/gpuwatch-hub$/d' ~/.ssh/authorized_keys && echo '${line}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
     // the copy comes from this hub, with a code that stops working within the hour, and is checked against the
     // hub's own checksum before it replaces the old one
-    const get = `mkdir -p ~/.gpuwatch && chmod 700 ~/.gpuwatch && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/collector.py -o ~/.gpuwatch/new.py && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ~/.gpuwatch/new.py ${S.collectorSha} && mv ~/.gpuwatch/new.py ~/.gpuwatch/gpuwatch.py && chmod 600 ~/.gpuwatch/gpuwatch.py && `;
+    const get = `mkdir -p ~/.gpuwatch && chmod 700 ~/.gpuwatch && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/collector.py -o ~/.gpuwatch/new.py && python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' ~/.gpuwatch/new.py ${S.collectorSha} && mv ~/.gpuwatch/new.py ~/.gpuwatch/gpuwatch.py && chmod 600 ~/.gpuwatch/gpuwatch.py && ` +
+      (S.signers && document.getElementById('signedMode').checked ? `echo '${S.signers}' > ~/.gpuwatch/update-key && ` : '');
     document.getElementById('authCmd').textContent = (locked ? get : '') + key;
     document.getElementById('authHelp').textContent = 'Run on each machine, as the account the hub logs in as. The key only works from the hub\'s address and can\'t forward ports or open a terminal. ' +
       (locked ? 'It can only start the collector kept in ~/.gpuwatch on that machine; what the hub sends is not run.'
@@ -515,11 +520,11 @@
   }
   // One command that updates the collector on every locked machine that is behind. It runs with the person's own SSH
   // login and sudo, not the hub's key: a hub that could replace the collector could run anything on the machine.
-  function updateCmd(login, list){
+  function updateCmd(login, list, signed){
     // in single quotes on the local side, so everything in it is left for the machine's shell
     const remote = `f=$(mktemp) && curl -fsS -H "Authorization: Bearer ${S.installCode}" ${location.origin}/setup.sh -o "$f" && ` +
       `python3 -c "import hashlib,pathlib,sys; sys.exit(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2])" "$f" ${S.setupSha} && ` +
-      `sudo bash "$f" update --origin ${location.origin} --code ${S.installCode} --account `;
+      `sudo bash "$f" update --origin ${location.origin} --code ${S.installCode}${signed ? ' --signed-updates' : ''} --account `;
     return `R='${remote}'; bad=; gwu(){ echo; echo "== $1"; ssh -t -p "$2" "${login}@$1" "$R$3" || bad="$bad $1"; }; ` +
       list.map(m => `gwu ${m.host} ${m.port} ${m.user}`).join('; ') + `; echo; [ -z "$bad" ] && echo "All updated." || echo "Not updated:$bad"`;
   }
@@ -529,13 +534,25 @@
   }
   function showUpdate(){
     const locked = S.hosts.filter(h => S.data[h] && S.data[h].ok && S.data[h].j && S.data[h].j.installed);
-    const behind = locked.filter(h => S.data[h].j.rev !== S.collectorRev);
+    const old = locked.filter(h => S.data[h].j.rev !== S.collectorRev);
+    // machines that take signed updates: one button. The others, and all that don't yet when the box is ticked: the command
+    const can = old.filter(h => S.data[h].j.can_update), busy = can.filter(h => ['waiting', 'updating'].includes(S.data[h].j.update));
+    const signed = !!S.signers && document.getElementById('signedMode').checked;
+    const behind = locked.filter(h => { const j = S.data[h].j; return !can.includes(h) && (j.rev !== S.collectorRev || (signed && !j.signed_updates)); });
+    const unsigned = locked.filter(h => !S.data[h].j.signed_updates);
+    document.getElementById('signedRow').hidden = !S.signers || !unsigned.length;
+    document.getElementById('updBtnRow').hidden = !can.length;
+    const btn = document.getElementById('updBtn');
+    btn.disabled = can.length === busy.length;
+    setText(btn, busy.length ? `Updating ${busy.length} machine${busy.length > 1 ? 's' : ''}…` : `Update ${can.length} machine${can.length > 1 ? 's' : ''}`);
+    setText(document.getElementById('updBtnInfo'), 'each machine checks the signature itself before it replaces anything');
+    setText(document.getElementById('updWhy'), !behind.length ? '' : can.length ? `${behind.length} more need${behind.length > 1 ? '' : 's'} the command below:` : '');
     document.getElementById('updBox').hidden = !locked.length || !S.setupSha;
-    document.getElementById('updForm').hidden = !behind.length;
-    setText(document.getElementById('updInfo'), behind.length ? `— ${behind.length} of ${locked.length} locked machines need it` : '— every locked machine is current');
+    document.getElementById('updForm').hidden = !behind.length && !(S.signers && unsigned.length);
+    setText(document.getElementById('updInfo'), old.length ? `— ${old.length} of ${locked.length} locked machines need it` : '— every locked machine is current');
     const login = document.getElementById('updUser').value.trim(), ok = /^[A-Za-z0-9_][\w.-]{0,63}$/.test(login);
-    document.getElementById('copyUpd').disabled = !ok;
-    setText(document.getElementById('updCmd'), !behind.length ? '' : ok ? updateCmd(login, behind.map(targetParts).filter(Boolean)) : 'Type your login first.');
+    document.getElementById('copyUpd').disabled = !ok || !behind.length;
+    setText(document.getElementById('updCmd'), !behind.length ? 'Tick Signed updates to turn them on for machines that don\'t have them yet.' : ok ? updateCmd(login, behind.map(targetParts).filter(Boolean), signed) : 'Type your login first.');
   }
   async function loadHosts(){
     try {
@@ -550,6 +567,7 @@
           S.collectorSha = /^[0-9a-f]{64}$/.test(j.collector_sha256 || '') ? j.collector_sha256 : '';
           S.installCode = /^[\w-]{16,64}$/.test(j.install_code || '') ? j.install_code : '';
           S.setupSha = /^[0-9a-f]{64}$/.test(j.setup_sha256 || '') ? j.setup_sha256 : '';
+          S.signers = /^gpuwatch namespaces="[\w-]+" ssh-ed25519 [A-Za-z0-9+\/=]+$/.test(j.signers || '') ? j.signers : '';
           S.collectorRev = Number.isInteger(j.collector_rev) ? j.collector_rev : 1;
           document.getElementById('dedRow').hidden = !S.setupSha;
           document.getElementById('dedUser').textContent = S.sshUser;
@@ -783,7 +801,9 @@
     // under "online": whether the collector on the machine is the one this hub would send. Only a locked machine
     // keeps its own copy, so only that can fall behind; elsewhere the hub sends its own every time.
     const behind = j && j.installed && j.rev !== S.collectorRev;
-    const col = !j ? '' : behind
+    const upd = j && (j.update === 'waiting' || j.update === 'updating');
+    const col = !j ? '' : upd ? `<span class="col y">${j.update === 'waiting' ? 'Update waiting' : 'Updating collector…'}</span>`
+      : behind && j.update ? `<span class="col r" title="The machine kept the collector it has.">Update failed: ${esc(j.update)}</span>` : behind
       ? `<span class="col r" title="The collector installed on this machine (from v${esc(j.version)}) is older than this hub's. It keeps working; Manage machines has one command that updates every machine.">Collector needs updating</span>`
       : `<span class="col g" title="${j.installed ? 'The collector installed on this machine is the one this hub would send.' : 'The hub sends its own collector to this machine every time it connects.'}">Collector current</span>`;
     e.st.innerHTML = d.ok
@@ -1724,6 +1744,14 @@
     };
     document.getElementById('copyCmd').onclick = () => copy(document.getElementById('authCmd').textContent);
     const uu = document.getElementById('updUser');
+    const sm = document.getElementById('signedMode');
+    sm.checked = !!store.get('signedMode', false);
+    sm.onchange = () => { store.set('signedMode', sm.checked); showKeyCmd(); showUpdate(); };
+    document.getElementById('updBtn').onclick = async ev => {
+      ev.target.disabled = true;
+      const targets = S.hosts.filter(h => S.data[h] && S.data[h].j && S.data[h].j.can_update);
+      try { await api('/update', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets})}); } catch(e) {}
+    };
     uu.value = store.get('updUser', '') || '';
     uu.oninput = () => { store.set('updUser', uu.value.trim()); showUpdate(); };
     document.getElementById('copyUpd').onclick = async () => {

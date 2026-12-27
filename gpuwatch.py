@@ -53,6 +53,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -61,10 +62,14 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.9.0"
+VERSION = "2.10.0"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
-COLLECTOR_REV = 2
+COLLECTOR_REV = 3
+# Public half of the key that releases of the collector are signed with ("ssh-ed25519 AAAA..."). Empty: no signed
+# updates. A machine does not go by this line: it trusts the key in its own ~/.gpuwatch/update-key and nothing else.
+RELEASE_KEY = ""
+SIGN_NAMESPACE = "gpuwatch-collector"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
 GiB = 1024 ** 3
@@ -1976,7 +1981,28 @@ class Remote:
         self.gpus_max = int(fnum(saved.get("gpus_max")) or 0)
         self.gpus_full_at = fnum(saved.get("gpus_full_at")) or time.time()
         self.last_ts = 0.0
+        self.update = None                 # None, "waiting", "updating", or why the last update did not happen
+        self.update_at = 0.0
         threading.Thread(target=self._run, daemon=True).start()
+
+    def can_update(self):
+        """Locked, set up to accept signed updates, and older than the signed collector this hub holds."""
+        s, up = self.snap, self.hub.signed
+        rev = fnum(s.get("rev")) if s else None
+        return bool(up and s and s.get("installed") is True and s.get("signed_updates") is True and rev is not None and rev < up["rev"])
+
+    def start_update(self):
+        """Reconnect and send the signed collector along. The machine checks it and answers (see apply_update)."""
+        with self.lock:
+            self.update, self.update_at = "updating", time.time()
+        self.restart()
+
+    def _update_done(self, res):
+        ok = isinstance(res, dict) and fnum(res.get("rev")) is not None and not res.get("error")
+        why = str((res.get("error") if isinstance(res, dict) else None) or "no reason given")[:200]
+        with self.lock:
+            self.update = None if ok else why
+        sys.stderr.write("gpuwatch: %s: collector %s\n" % (self.target, "updated" if ok else "not updated: " + why))
 
     def restart(self):
         """Reconnect (e.g. after pinned services changed); the run loop starts a new session."""
@@ -2025,12 +2051,12 @@ class Remote:
         """(snapshot, None) or (None, error). The snapshot carries the hub's energy counter too."""
         with self.lock:
             if self.err or not self.snap:
-                return None, self.err or "connecting"
+                return None, "updating the collector" if self.update == "updating" else self.err or "connecting"
             age = time.time() - self.last_ts
             if age > self.hub.stale_after:
                 return None, "stalled: no data for %d s, reconnecting" % age
             return dict(self.snap, energy_wh=round(self.energy_wh, 3), energy_since=self.energy_since,
-                        gpus_expected=self.gpus_max), None
+                        gpus_expected=self.gpus_max, update=self.update, can_update=self.can_update()), None
 
     def dump(self):
         with self.lock:
@@ -2038,12 +2064,14 @@ class Remote:
                     "gpus_max": self.gpus_max, "gpus_full_at": self.gpus_full_at}
 
     def _demo(self, name, mode):
-        src = Demo(mode)
+        src, new = Demo(mode), False
         while not self.stopped:
             snap = src.collect()
+            if self.update == "updating" and time.time() - self.update_at > 3:
+                self.update, new = None, True
             # the demo fleet shows both collector states: all locked and current, except one that is a revision behind
             snap.update(hostname=name, version=VERSION, interval=self.hub.interval, services=demo_services(mode),
-                        installed=True, rev=COLLECTOR_REV - (1 if mode == "invoke" else 0))
+                        installed=True, rev=COLLECTOR_REV - (1 if mode == "invoke" and not new else 0), signed_updates=mode != "nas")
             self._ingest(snap)
             time.sleep(self.hub.interval)
 
@@ -2062,6 +2090,10 @@ class Remote:
                 return
             remote_cmd = "python3 - --stream --interval %s %s" % (self.hub.interval, self.hub.remote_args)
             script = self.hub.script.replace('PINS_JSON = "[]"', "PINS_JSON = %r" % json.dumps(self.hub.pins.get(self.target, [])), 1)
+            with self.lock:
+                sending = self.update == "updating" and self.can_update()
+            if sending:                    # one line of data after the code; only a locked collector looks for it
+                script += "\nUPDATE_JSON = %r\n" % json.dumps({"code": self.hub.signed["code"], "sig": self.hub.signed["sig"]})
             cmd = ["ssh", "-F", "/dev/null", "-T", "-i", self.hub.key, "-p", port,
                    "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
                    "-o", "PreferredAuthentications=publickey", "-o", "UpdateHostKeys=no",
@@ -2101,6 +2133,9 @@ class Remote:
                     if not isinstance(snap, dict):
                         continue
                     got, backoff = True, 3
+                    if "update" in snap and "gpus" not in snap:
+                        self._update_done(snap["update"])
+                        continue
                     self._ingest(snap)
                 p.wait()
                 time.sleep(0.2)
@@ -2117,6 +2152,8 @@ class Remote:
 
 class Hub:
     SAVE_EVERY = 300        # seconds between writes of data/history.json
+    UPDATES_AT_ONCE = 8     # machines whose collector is being replaced at the same time
+    UPDATE_TIMEOUT = 120    # seconds a machine gets to answer
 
     def __init__(self, args):
         self.args = args
@@ -2155,10 +2192,13 @@ class Hub:
             hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
             if _USER_RE.match(self.ssh_user) and re.match(r"^[0-9A-Za-z.:,/*?!-]{0,200}$", hub_ip) and re.match(r"^[A-Za-z0-9@+/=. -]+$", self.pubkey):
                 self.setup_script = (tpl.replace("__ACCOUNT__", self.ssh_user).replace("__HUB_IP__", hub_ip)
-                                     .replace("__PUBKEY__", self.pubkey).replace("__SHA256__", self.script_sha256))
+                                     .replace("__PUBKEY__", self.pubkey).replace("__SHA256__", self.script_sha256)
+                                     .replace("__SIGNERS__", signers_line(RELEASE_KEY).strip() if RELEASE_KEY else ""))
         except OSError:
             pass
         self.setup_sha256 = hashlib.sha256(self.setup_script.encode("utf-8")).hexdigest() if self.setup_script else ""
+        self.signed = self._signed_collector()
+        self.update_lock = threading.Lock()
         self.hostname = args.name or "gpuwatch-hub"
         self.hub_ip = os.environ.get("GPUWATCH_HUB_IP", "")
         self.demo_fleet = os.environ.get("GPUWATCH_DEMO_FLEET", "") not in ("", "0", "false", "no")
@@ -2201,6 +2241,63 @@ class Hub:
         self.mqtt = Mqtt.from_env(self)
         self.alerts = Alerts.from_env(self)
         threading.Thread(target=self._maintain, daemon=True).start()
+
+    def _signed_collector(self):
+        """The signed collector that came with this image -> {rev, code (base64), sig}, or None. It is checked here
+        only to say early that something is off; what counts is the check each machine makes."""
+        try:
+            with open(os.path.join(HERE, "signed", "collector.py"), "rb") as f:
+                code = f.read()
+            with open(os.path.join(HERE, "signed", "collector.py.sig")) as f:
+                sig = f.read()
+        except OSError:
+            return None
+        rev, bad = rev_of(code.decode("utf-8", "replace")), "RELEASE_KEY is not set"
+        if RELEASE_KEY:
+            d = tempfile.mkdtemp(prefix="gpuwatch-")
+            try:
+                with open(os.path.join(d, "signers"), "w") as f:
+                    f.write(signers_line(RELEASE_KEY))
+                bad = verify_signature(code, sig, os.path.join(d, "signers"))
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+        if not bad and rev != COLLECTOR_REV:
+            bad = "it is revision %s and this hub's is %d" % (rev, COLLECTOR_REV)
+        if bad:
+            sys.stderr.write("gpuwatch: the signed collector is not used: %s\n" % bad)
+            return None
+        return {"rev": rev, "code": base64.b64encode(code).decode(), "sig": sig}
+
+    def update_collectors(self, targets):
+        """Send the signed collector to these machines, a few at a time. Returns how many will be updated."""
+        with self.lock:
+            rs = [self.remotes[t] for t in self.hosts if t in targets and t in self.remotes]
+        todo = []
+        for r in rs:
+            with r.lock:
+                if r.can_update() and r.update not in ("waiting", "updating"):
+                    r.update = "waiting"
+                    todo.append(r)
+        if todo:
+            threading.Thread(target=self._update_all, args=(todo,), daemon=True).start()
+        return len(todo)
+
+    def _update_all(self, todo):
+        with self.update_lock:                       # a second click waits for the first round
+            waiting, busy = deque(todo), []
+            while waiting or busy:
+                for r in list(busy):
+                    with r.lock:
+                        if r.update == "updating" and time.time() - r.update_at > self.UPDATE_TIMEOUT:
+                            r.update = "no answer from the machine; it keeps the collector it has"
+                        if r.update != "updating" or r.stopped:
+                            busy.remove(r)
+                while waiting and len(busy) < self.UPDATES_AT_ONCE:
+                    r = waiting.popleft()
+                    if not r.stopped:
+                        r.start_update()
+                        busy.append(r)
+                time.sleep(0.5)
 
     def _apply(self, hosts):
         with self.lock:
@@ -2319,7 +2416,8 @@ class Hub:
                 "api_token": self.auth.api_token, "hub_ip": self.hub_ip, "collector_sha256": self.script_sha256,
                 "install_code": self.install_code(), "two_step": bool(self.auth.totp_secret),
                 "setup_sha256": self.setup_sha256, "session_days": round(self.auth.session_days, 2),
-                "collector_rev": COLLECTOR_REV, "max_machines": self.max_machines,
+                "collector_rev": COLLECTOR_REV, "signed_rev": self.signed["rev"] if self.signed else None,
+                "signers": signers_line(RELEASE_KEY).strip() if RELEASE_KEY else "", "max_machines": self.max_machines,
                 "https_only": self.https_only, "hide_args": self.hide_args,
                 "mqtt": self.mqtt.status() if self.mqtt else None,
                 "ntfy": self.alerts.status() if self.alerts else None}
@@ -3476,7 +3574,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True},
                        headers={"Set-Cookie": "gw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
-        if path not in ("/config", "/hostkey", "/ntfy-test", "/logout-all"):
+        if path not in ("/config", "/hostkey", "/ntfy-test", "/logout-all", "/update"):
             self._send(404, {"error": "not found"})
             return
         # changes need: a valid session, our custom header (forces CORS preflight, which we never allow) and same origin
@@ -3495,6 +3593,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self._json_body()
+            if path == "/update":
+                want = body.get("targets")
+                if not isinstance(want, list):
+                    raise ValueError("targets must be a list")
+                n = a.update_collectors({norm_target(str(t)) for t in want[:1024]})
+                if n:
+                    a.security("collector update started", "The signed collector is being sent to %d machine%s." % (n, "" if n == 1 else "s"))
+                self._send(200, {"ok": True, "started": n})
+                return
             if path == "/hostkey":
                 if not a.forget_host_key(body.get("target")):
                     self._send(404, {"error": "unknown machine"})
@@ -3571,6 +3678,110 @@ class Server(ThreadingHTTPServer):
             self._done(client_address[0])
 
 
+def verify_signature(code, sig, signers):
+    """None when `sig` is a good signature of `code` (bytes) by a key in the file `signers`, else what is wrong.
+    ssh-keygen does the checking (OpenSSH 8.1 or newer); Python's standard library has no public-key signatures."""
+    tool = shutil.which("ssh-keygen") or next((p for p in ("/usr/bin/ssh-keygen", "/usr/local/bin/ssh-keygen") if os.path.exists(p)), None)
+    if not tool:
+        return "ssh-keygen is not installed here"
+    d = tempfile.mkdtemp(prefix="gpuwatch-")
+    try:
+        path = os.path.join(d, "sig")
+        with open(path, "w") as f:
+            f.write(sig)
+        r = subprocess.run([tool, "-Y", "verify", "-f", signers, "-I", "gpuwatch", "-n", SIGN_NAMESPACE, "-s", path],
+                           input=code, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        if r.returncode == 0:
+            return None
+        out = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        return "the signature was not accepted" + (" (%s)" % out[-1][:120] if out else "")
+    except Exception as e:
+        return "the signature could not be checked (%s)" % str(e)[:120]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def signers_line(pubkey):
+    """An ssh-keygen "allowed signers" line for one public key: it counts for gpuwatch's collector and nothing else."""
+    return 'gpuwatch namespaces="%s" %s\n' % (SIGN_NAMESPACE, " ".join(pubkey.split()[:2]))
+
+
+def rev_of(code):
+    m = re.search(r"^COLLECTOR_REV = (\d+)$", code, re.M)
+    return int(m.group(1)) if m else None
+
+
+def update_from(text):
+    """The signed collector in what the hub sent -> (code, signature), or None. Read as data; nothing is run."""
+    m = re.search(r"^UPDATE_JSON = (.+)$", text or "", re.M)
+    if not m:
+        return None
+    try:
+        j = json.loads(ast.literal_eval(m.group(1).strip()))
+        return base64.b64decode(j["code"], validate=True), str(j["sig"])
+    except Exception:
+        return b"", ""
+
+
+def try_collector(path, rev):
+    """Start the new collector the way the hub does and wait for its first line. None if that works."""
+    p = subprocess.Popen([sys.executable, path, "--stream", "--installed", "--interval", "1"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    timer = threading.Timer(30, p.kill)
+    timer.start()
+    try:
+        j = json.loads(p.stdout.readline(2000000) or b"null")
+        ok = isinstance(j, dict) and j.get("installed") is True and j.get("rev") == rev and j.get("kind") != "error"
+    except ValueError:
+        ok = False
+    finally:
+        timer.cancel()
+        try:
+            os.killpg(p.pid, signal.SIGKILL)          # with the nvidia-smi processes it started
+        except OSError:
+            pass
+        p.stdout.close()
+        p.wait()
+    return None if ok else "the new collector did not work on this machine"
+
+
+def apply_update(code, sig, me, signers):
+    """On a locked machine: replace the installed collector `me` with `code`, if this machine accepts that.
+    Everything is decided here and not by the hub: the key is the one kept on this machine, and the revision is read
+    from the signed code itself, so an older signed release can't be brought back. Returns (new revision, None) or
+    (None, why not)."""
+    if not os.path.isfile(signers):
+        return None, "this machine does not accept updates from the hub"
+    if not code or len(code) > 4000000 or len(sig) > 8000:
+        return None, "the update is damaged"
+    bad = verify_signature(code, sig, signers)
+    if bad:
+        return None, bad
+    rev = rev_of(code.decode("utf-8", "replace"))
+    if rev is None or rev <= COLLECTOR_REV:
+        return None, "it is not newer than the collector already here"
+    new = me + ".new"
+    try:
+        if os.path.lexists(new):
+            os.remove(new)
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(code)
+        bad = try_collector(new, rev)
+        if bad:
+            return None, bad
+        shutil.copyfile(me, me + ".old")              # to go back by hand, should that ever be needed
+        os.chmod(me + ".old", 0o600)
+        os.replace(new, me)
+        return rev, None
+    except OSError as e:
+        return None, "could not write the collector (%s)" % (e.strerror or e)
+    finally:
+        try:
+            os.remove(new)
+        except OSError:
+            pass
+
+
 def pins_from(text):
     """The pinned services in what the hub sent, read as data. Nothing in `text` is ever run."""
     m = re.search(r"^PINS_JSON = (.+)$", text or "", re.M)
@@ -3585,13 +3796,22 @@ def stream(args):
     """Remote side of hub mode: print one JSON snapshot per line until the pipe closes."""
     demo = args.demo or os.environ.get("GPUWATCH_DEMO")
     name = args.name or os.environ.get("GPUWATCH_NAME") or socket.gethostname().split(".")[0]
+    me = os.path.abspath(__file__) if args.installed else ""
+    signers = os.path.join(os.path.dirname(me), "update-key")
     if args.installed:
         # This copy lives on the machine. The hub still pipes its own copy in, as it does for machines without
-        # one; here that is read to the end for the pinned services only, so the hub's key can't bring code along.
+        # one; here that is read to the end for the pinned services only, so the hub's key can't bring code along. The
+        # one exception is a collector signed with the key this machine keeps, and only if it was set up to accept those.
         try:
-            pins = pins_from(sys.stdin.read(8000000))
+            sent = sys.stdin.read(8000000)
         except Exception:
-            pins = []
+            sent = ""
+        pins, update = pins_from(sent), update_from(sent)
+        if update:
+            rev, why = apply_update(update[0], update[1], me, signers)
+            print(json.dumps({"update": {"rev": rev, "error": why}}), flush=True)
+            if rev:
+                return                      # the hub connects again and starts the new one
     else:
         try:
             pins = json.loads(PINS_JSON)
@@ -3605,7 +3825,8 @@ def stream(args):
             snap = source.collect()
         except Exception as e:
             snap = {"kind": "error", "error": str(e), "gpus": [], "procs": [], "host": {}}
-        snap.update(hostname=name, version=VERSION, rev=COLLECTOR_REV, interval=args.interval, installed=bool(args.installed))
+        snap.update(hostname=name, version=VERSION, rev=COLLECTOR_REV, interval=args.interval, installed=bool(args.installed),
+                    signed_updates=bool(args.installed) and os.path.isfile(signers))
         if services:
             snap["services"] = services.snapshot()
             snap["discovery"] = services.diag()

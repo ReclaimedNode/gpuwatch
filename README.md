@@ -92,7 +92,9 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
    The hub's key can then only start that collector and can't send code to the machine. The price: when a gpuwatch update changes the collector, the dashboard marks the machine (`Collector needs updating`) until its copy is replaced. It keeps working in between, and updates that only touch the hub don't ask for it. See [SECURITY.md](SECURITY.md).
 3. Add the machine in **Manage machines**: `192.168.1.50` or `user@192.168.1.50[:port]`. Several at once works too, separated by commas.
 
-**Updating every collector at once:** after such an update, **Manage machines** shows **Update all collectors**. Type your own login on the machines and paste the command it makes on a computer that can SSH to them. It visits each machine that is behind, downloads the collector from the hub, checks it and replaces the old one, and ends with a list of any it could not update. It needs sudo on the machines (a machine may ask for your password) and changes nothing else on them. The hub can't do this by itself: that is what Locked means.
+**Updating every collector at once:** after such an update, **Manage machines** shows **Update all collectors**. Type your own login on the machines and paste the command it makes on a computer that can SSH to them. It visits each machine that is behind, downloads the collector from the hub, checks it and replaces the old one, and ends with a list of any it could not update. It needs sudo on the machines (a machine may ask for your password) and changes nothing else on them.
+
+**Signed updates (optional): a button instead of the command.** Tick **Signed updates** before you copy that command (or the one that sets a machine up). It also puts gpuwatch's public release key on the machine, in `~/.gpuwatch/update-key`. After that, **Update N machines** under **Manage machines** sends the new collector over the connection the hub already has, eight machines at a time. Each machine checks for itself that the collector is signed with that key and newer than its own, tries it, and only then replaces the old one (kept as `gpuwatch.py.old`). Anything else is refused and it carries on as it was. It needs `ssh-keygen` from OpenSSH 8.1 or newer on the machine. To turn it off on a machine, delete `update-key`. The option only shows in images built with a release key.
 
 **Requirements on each machine:** an SSH server and `python3` (3.8+, standard library only).
 - **Linux + NVIDIA:** `nvidia-smi` must work for that user.
@@ -212,6 +214,16 @@ Another port works too, as long as it is below 49152. The miner's port does not 
 **Not yet tested on a live rig.** Neither program documents its JSON, so this follows the field names other open-source tools read. If something is missing or wrong, open an issue with the output of `curl -s http://127.0.0.1:21550` (or `:3001`), wallet address removed.
 
 Other mining programs, fan control and clock control are not supported.
+
+## Signing releases
+
+For whoever publishes the image (you, if you run a fork). Once:
+
+1. Make a key on your own computer: `ssh-keygen -t ed25519 -N "" -C gpuwatch-release -f gpuwatch-release`.
+2. In the repository's **Settings → Environments**, create `collector-signing`, add yourself under **Required reviewers**, and limit **Deployment branches** to `main`. Add the contents of the file `gpuwatch-release` as the environment secret `COLLECTOR_SIGNING_KEY`. Keep the file itself somewhere safe and offline.
+3. Put the first two words of `gpuwatch-release.pub` in `RELEASE_KEY` in `gpuwatch.py`.
+
+From then on, a push to `main` that raises `COLLECTOR_REV` waits for your approval in the **Actions** tab before the image is published. Other pushes don't ask. Machines trust the key they were given, so after changing the key each machine needs the update command once more.
 
 ## Home Assistant (MQTT)
 
