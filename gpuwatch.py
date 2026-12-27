@@ -68,7 +68,7 @@ VERSION = "2.10.0"
 COLLECTOR_REV = 3
 # Public half of the key that releases of the collector are signed with ("ssh-ed25519 AAAA..."). Empty: no signed
 # updates. A machine does not go by this line: it trusts the key in its own ~/.gpuwatch/update-key and nothing else.
-RELEASE_KEY = ""
+RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ5BB+qMNHWrwSxWBr53iXOTugxFxEUDUeM6m6pUK+I"
 SIGN_NAMESPACE = "gpuwatch-collector"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MiB = 1024 ** 2
