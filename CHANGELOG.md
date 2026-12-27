@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.10.1
+
+The collector is unchanged: locked machines need no update.
+
+### Fixed
+- **Cards no longer grow and shrink by themselves.** When a model server started working, its label got longer (`3 running · 2 queued · 48.3 tok/s`), and on a machine with several services the labels wrapped onto a second line and back with every request. A card now keeps the tallest height it has needed until the window's width changes or the page is reloaded, so it can still grow once.
+
 ## 2.10.0
 
 The collector changed: locked machines need the update command once more. Tick **Signed updates** when you copy it, and it is the last time.
