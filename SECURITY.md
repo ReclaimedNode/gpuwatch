@@ -26,11 +26,21 @@ gpuwatch is meant for a **trusted home or lab LAN**. It has its own login, but d
 ## Recommended setup on each machine
 
 - On the hub: set `GPUWATCH_HTTPS_ONLY=1` once it sits behind an HTTPS reverse proxy, name that proxy in `GPUWATCH_TRUSTED_PROXY`, consider `GPUWATCH_TOTP_SECRET`, and take `GPUWATCH_PASSWORD` out of `.env` after the first start (the hash in `data/` is enough).
-- **Tick Dedicated account** under **Manage machines** and run the command it shows (or just **Locked**, if the account is already there). The hub's key can then only start the collector that is on the machine. When an update changes the collector, the dashboard marks machines whose copy is older; they keep working, and **Update all collectors** makes one command that updates them, run with your own SSH login and sudo. The hub can't replace a locked collector itself.
+- **Tick Dedicated account** under **Manage machines** and run the command it shows (or just **Locked**, if the account is already there). The hub's key can then only start the collector that is on the machine. When an update changes the collector, the dashboard marks machines whose copy is older; they keep working, and **Update all collectors** makes one command that updates them, run with your own SSH login and sudo. The hub can't replace a locked collector itself, except by a signed update on a machine you set up for that (next section).
 - Use a dedicated, non-admin account (e.g. `gpuwatch`) rather than your own. Without Locked this is what limits the damage, so it matters most there.
 - The key line uses `from="<hub IP>"`, `restrict` and a forced `command=`, so the key only works from the hub and can't forward ports or open a terminal. Set `GPUWATCH_HUB_IP`, or the line has no `from=`.
 - Tick "this machine is the one the hub runs on" only on that machine. It adds `172.16.0.0/12` to `from=`, which is where Docker connects from. Lines installed by gpuwatch 2.5 and older have that range on every machine: run the command again to drop it, above all if your LAN uses 172.16-31.x.x addresses.
 - On macOS, the optional sudo rule allows only the exact `powermetrics` command gpuwatch runs. Don't grant `/usr/bin/powermetrics` with arbitrary arguments: it can write files as root.
+
+## Signed updates (optional)
+
+A locked machine can be set up to take a newer collector from the hub. What that changes:
+
+- **The machine decides, not the hub.** It accepts a collector only if it has a file `~/.gpuwatch/update-key`, which you put there with your own login; the collector is signed with that key (`ssh-keygen -Y verify`, for this purpose only); its revision, read from the signed code, is higher than the installed one; and it starts on this machine. The hub can't add the file, so taking over the hub doesn't turn this on.
+- **What a hub that was taken over could do:** install a genuine, newer gpuwatch release on those machines. Not its own code, and not an older release.
+- **What you trust instead:** the signing key and the GitHub repository. The private key is a secret of a GitHub environment that needs a person's approval for each signature. Whoever holds the key *and* controls a hub can run code on the machines that hub watches, as the collector's account. Whoever can approve that environment can have a collector signed, so protect that GitHub account with a passkey or two-factor sign-in.
+- If the key may have leaked, delete `~/.gpuwatch/update-key` on the machines. That stops updates at once.
+- Starting updates needs a signed-in session, like any other change, and is logged and sent to your phone when alerts are on.
 
 ## Known limitations
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.10.0
+
+The collector changed: locked machines need the update command once more. Tick **Signed updates** when you copy it, and it is the last time.
+
+### Added
+- **Signed updates: update every machine with one button.** Under **Manage machines**, the hub sends the new collector to the locked machines that are behind, eight at a time. Each machine checks for itself that it is signed with the gpuwatch release key and newer than its own, tries it, and only then replaces the old one. Optional, and set per machine with your own login: a hub that was taken over can't turn it on, and can't make a machine run anything but a genuine, newer release. See [SECURITY.md](SECURITY.md).
+- Each card shows how its update is going, and why if a machine refused.
+- `gpuwatch-account.sh` takes `--signed-updates` for `install` and `update`, and `status` says whether a machine accepts them.
+- The build signs the collector once per collector revision, after a person approves it on GitHub.
+- A merge to `main` with a new `VERSION` now makes the version tag, the versioned image and the GitHub release by itself.
+
 ## 2.9.0
 
 The collector changed: locked machines show `Collector needs updating` until you run the new update command. They keep working in between.

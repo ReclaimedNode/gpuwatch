@@ -16,8 +16,85 @@ permissions:
   attestations: write
 
 jobs:
-  test-and-publish:
+  # Signed collector updates (see "Signing releases" in the README). Everything here is skipped while RELEASE_KEY in
+  # gpuwatch.py is empty. A collector is signed once per COLLECTOR_REV and kept as the release "collector-rN".
+  signing-needed:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      rev: ${{ steps.look.outputs.rev }}
+      enabled: ${{ steps.look.outputs.enabled }}
+      needed: ${{ steps.look.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests, before anyone is asked to approve
+        run: python3 -m unittest discover -s tests
+      - name: Is this collector revision signed already?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev="$(sed -n 's/^COLLECTOR_REV = \([0-9][0-9]*\)$/\1/p' gpuwatch.py)"
+          key="$(sed -n 's/^RELEASE_KEY = "\(.*\)"$/\1/p' gpuwatch.py)"
+          test -n "$rev"
+          enabled=false; needed=false
+          if [ -n "$key" ]; then
+            enabled=true
+            tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+            grep -qx "collector-r$rev" <<< "$tags" || needed=true
+          fi
+          printf 'rev=%s\nenabled=%s\nneeded=%s\n' "$rev" "$enabled" "$needed" >> "$GITHUB_OUTPUT"
+          echo "Collector revision $rev, signing enabled: $enabled, signature needed: $needed" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$needed" = true ]; then
+            echo "Approving signs gpuwatch.py of commit $GITHUB_SHA, SHA-256 $(sha256sum gpuwatch.py | cut -d' ' -f1). Machines that accept signed updates will run it." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # The private key is a secret of the "collector-signing" environment, which waits for a person's approval
+  # and only runs for the main branch (both are set on the environment in the repository's settings).
+  sign-collector:
+    needs: signing-needed
+    if: needs.signing-needed.outputs.needed == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: collector-signing
+    permissions:
+      contents: write        # to create the release that holds the signature
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign the collector and check the signature
+        env:
+          SIGNING_KEY: ${{ secrets.COLLECTOR_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY" || { echo "::error::the secret COLLECTOR_SIGNING_KEY is not set in the environment collector-signing"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/signing-key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" | tr -d '\r' > "$key"
+          cp gpuwatch.py signed/collector.py
+          ssh-keygen -Y sign -q -n gpuwatch-collector -f "$key" signed/collector.py
+          bash scripts/check-signed.sh
+      - name: Keep it as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ needs.signing-needed.outputs.rev }}
+        run: |
+          gh release create "collector-r$REV" signed/collector.py signed/collector.py.sig --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Signed collector, revision $REV" --notes "Built into the gpuwatch image, for machines that accept signed updates. Nothing to download by hand."
+
+  test-and-publish:
+    needs: [signing-needed, sign-collector]
+    # also when those two were skipped (a pull request, or nothing to sign), but not when one failed or was refused
+    if: ${{ !cancelled() && needs.signing-needed.result != 'failure' && needs.sign-collector.result != 'failure' }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,6 +106,7 @@ jobs:
           node -e "const s=require('fs').readFileSync('dashboard.html','utf8'); new Function(s.split('<script>')[1].split('</script>')[0]);"
           sh -n docker/entrypoint.sh tests/fake-nvidia-smi
           bash -n scripts/gpuwatch-account.sh
+          bash -n scripts/check-signed.sh
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
@@ -39,6 +117,34 @@ jobs:
           v="$(python3 -c 'import re; print(re.search(r"^VERSION = \"(.+?)\"", open("gpuwatch.py").read(), re.M).group(1))')"
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match VERSION $v in gpuwatch.py"; exit 1; }
           grep -qx "## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+
+      # A merge to main whose VERSION has no tag yet is a new release: this run publishes the image under that version
+      # too, and the release job makes the tag and the GitHub release. Nobody has to push a tag.
+      - name: Is this a new version?
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="$(sed -n 's/^VERSION = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' gpuwatch.py)"
+          test -n "$v" || { echo "::error::VERSION in gpuwatch.py must look like 1.2.3"; exit 1; }
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')"
+          new=false
+          grep -qxF "v$v" <<< "$tags" || new=true
+          if [ "$new" = true ]; then
+            grep -qxF "## $v" CHANGELOG.md || { echo "::error::version $v is new, but CHANGELOG.md has no '## $v' section"; exit 1; }
+          fi
+          release=false
+          if [ "$new" = true ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then release=true; fi
+          printf 'version=%s\nminor=%s\nrelease=%s\n' "$v" "${v%.*}" "$release" >> "$GITHUB_OUTPUT"
+
+      - name: Get the signed collector
+        if: needs.signing-needed.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ needs.signing-needed.outputs.rev }}
+        run: |
+          gh release download "collector-r$REV" --repo "$GITHUB_REPOSITORY" --dir signed --pattern 'collector.py*'
+          bash scripts/check-signed.sh
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -111,6 +217,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release }}
+            type=raw,value=${{ steps.version.outputs.minor }},enable=${{ steps.version.outputs.release }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
@@ -141,7 +249,8 @@ jobs:
           push-to-registry: true
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # after a merge to main with a new version, or for a tag pushed by hand
+    if: ${{ !cancelled() && needs.test-and-publish.result == 'success' && (needs.test-and-publish.outputs.release == 'true' || startsWith(github.ref, 'refs/tags/v')) }}
     needs: test-and-publish
     runs-on: ubuntu-latest
     permissions:
@@ -153,7 +262,8 @@ jobs:
       - name: Create the GitHub release from the changelog
         env:
           GH_TOKEN: ${{ github.token }}
+          v: ${{ needs.test-and-publish.outputs.version }}
         run: |
-          v="${GITHUB_REF_NAME#v}"
           awk -v h="## $v" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "gpuwatch $v" --notes-file notes.md
+          # makes the tag on this commit when it is not there yet
+          gh release create "v$v" --target "$GITHUB_SHA" --title "gpuwatch $v" --notes-file notes.md

@@ -9,3 +9,6 @@ history.json
 __pycache__/
 *.pyc
 .DS_Store
+# put there by the image build
+signed/collector.py
+signed/collector.py.sig
