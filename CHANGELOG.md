@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.10.2
+
+The collector is unchanged: locked machines need no update.
+
+### Fixed
+- **Cards no longer open without being asked.** All tabs of a browser shared one list of open cards, and a tab read it again whenever it reloaded, which it does by itself after a hub update. Cards opened in another tab, or long ago, then appeared open. Each tab now keeps its own list, also across a reload; a new tab starts with the cards last left open in that browser.
+
+### Changed
+- A card opens and closes with its arrow, now a button, and no longer with a click anywhere on its header.
+
 ## 2.10.1
 
 The collector is unchanged: locked machines need no update.
