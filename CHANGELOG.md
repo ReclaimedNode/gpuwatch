@@ -9,6 +9,7 @@ The collector changed: locked machines need the update command once more. Tick *
 - Each card shows how its update is going, and why if a machine refused.
 - `gpuwatch-account.sh` takes `--signed-updates` for `install` and `update`, and `status` says whether a machine accepts them.
 - The build signs the collector once per collector revision, after a person approves it on GitHub.
+- A merge to `main` with a new `VERSION` now makes the version tag, the versioned image and the GitHub release by itself.
 
 ## 2.9.0
 

@@ -92,6 +92,9 @@ jobs:
     # also when those two were skipped (a pull request, or nothing to sign), but not when one failed or was refused
     if: ${{ !cancelled() && needs.signing-needed.result != 'failure' && needs.sign-collector.result != 'failure' }}
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,6 +117,25 @@ jobs:
           v="$(python3 -c 'import re; print(re.search(r"^VERSION = \"(.+?)\"", open("gpuwatch.py").read(), re.M).group(1))')"
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match VERSION $v in gpuwatch.py"; exit 1; }
           grep -qx "## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+
+      # A merge to main whose VERSION has no tag yet is a new release: this run publishes the image under that version
+      # too, and the release job makes the tag and the GitHub release. Nobody has to push a tag.
+      - name: Is this a new version?
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="$(sed -n 's/^VERSION = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' gpuwatch.py)"
+          test -n "$v" || { echo "::error::VERSION in gpuwatch.py must look like 1.2.3"; exit 1; }
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')"
+          new=false
+          grep -qxF "v$v" <<< "$tags" || new=true
+          if [ "$new" = true ]; then
+            grep -qxF "## $v" CHANGELOG.md || { echo "::error::version $v is new, but CHANGELOG.md has no '## $v' section"; exit 1; }
+          fi
+          release=false
+          if [ "$new" = true ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then release=true; fi
+          printf 'version=%s\nminor=%s\nrelease=%s\n' "$v" "${v%.*}" "$release" >> "$GITHUB_OUTPUT"
 
       - name: Get the signed collector
         if: needs.signing-needed.outputs.enabled == 'true'
@@ -195,6 +217,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release }}
+            type=raw,value=${{ steps.version.outputs.minor }},enable=${{ steps.version.outputs.release }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
@@ -225,7 +249,8 @@ jobs:
           push-to-registry: true
 
   release:
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.test-and-publish.result == 'success' }}
+    # after a merge to main with a new version, or for a tag pushed by hand
+    if: ${{ !cancelled() && needs.test-and-publish.result == 'success' && (needs.test-and-publish.outputs.release == 'true' || startsWith(github.ref, 'refs/tags/v')) }}
     needs: test-and-publish
     runs-on: ubuntu-latest
     permissions:
@@ -237,7 +262,8 @@ jobs:
       - name: Create the GitHub release from the changelog
         env:
           GH_TOKEN: ${{ github.token }}
+          v: ${{ needs.test-and-publish.outputs.version }}
         run: |
-          v="${GITHUB_REF_NAME#v}"
           awk -v h="## $v" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "gpuwatch $v" --notes-file notes.md
+          # makes the tag on this commit when it is not there yet
+          gh release create "v$v" --target "$GITHUB_SHA" --title "gpuwatch $v" --notes-file notes.md
