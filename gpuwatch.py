@@ -62,7 +62,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.10.2"
+VERSION = "2.10.3"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
 COLLECTOR_REV = 3
