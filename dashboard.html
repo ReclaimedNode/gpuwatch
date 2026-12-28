@@ -79,6 +79,8 @@
   .fill{height:100%;border-radius:3px;transition:width .4s ease}
   .gpu .fill,.cpu .fill{background:var(--cyan)} .mem .fill{background:var(--green)}
   .mt.cpu .ml + .ml{margin-top:2px} .mt.cpu .ml .rx{white-space:nowrap}
+  .mem .split > span:first-child{display:none} .mem .split .mf{display:flex;gap:3px;flex:1;min-width:0}
+  .mem .split .mf span{flex:1 1 0;min-width:0;text-align:center;white-space:nowrap;overflow:hidden}
   .mem .fill.hi{background:#5bbf6a}
   .kv{font-size:12px;line-height:1.5;white-space:nowrap}
   .kv .k{color:var(--dim);display:inline-block;width:4.5ch}
@@ -658,7 +660,7 @@
         sec.querySelector('.rm').onclick = ev => { ev.stopPropagation(); if (confirmRemove(h)) removeHost(h); };
         const q = sel => sec.querySelector(sel);
         e = { sec, hh: q('.hh'), hn: q('.hn'), addr: q('.addr'), st: q('.st'), badge: q('.badge-c'),
-              gv: q('.gpu .gv'), gsegs: q('.gpu .segs'), mv: q('.mem .mv'), mfill: q('.mem .fill'), mf: q('.mem .mf'),
+              gv: q('.gpu .gv'), gsegs: q('.gpu .segs'), mv: q('.mem .mv'), msegs: q('.mem .segs'), mf: q('.mem .mf'),
               mlab: q('.mem .mlab'), pw: q('.pw'), cv: q('.cpu .cv'), cfill: q('.cpu .fill'), rx: q('.cpu .rx'), tx: q('.cpu .tx'), err: q('.hh .err'), svcs: q('.hh .svcs'),
               devs: q('.devs'), eff: q('.eff'), note: q('.note'), charts: q('.charts'), tbody: q('tbody'), canv: {},
               fix: q('.hh .fix') };
@@ -1178,13 +1180,25 @@
     e.gv.textContent = utils.length ? (gpus.length > 1
       ? `avg ${Math.round(utils.reduce((a, b) => a + b, 0) / utils.length)}%  max ${Math.round(Math.max(...utils))}%`
       : Math.round(utils[0]) + '%') : (gpus.length ? 'N/A' : '—');
-    // GPU memory (summed)
+    // GPU memory: the sum as text, one segment per GPU
     const used = gpus.reduce((a, g) => a + (g.mem_used || 0), 0);
     const tot = gpus.reduce((a, g) => a + (g.mem_total || 0), 0);
     e.mlab.textContent = memLabel(j);
-    e.mfill.style.width = tot ? Math.min(100, 100 * used / tot) + '%' : '0';
+    if (e.msegs.children.length !== Math.max(1, gpus.length)) {
+      e.msegs.innerHTML = Array.from({length: Math.max(1, gpus.length)}, () => '<div class="track"><div class="fill" style="width:0"></div></div>').join('');
+    }
+    if (!gpus.length) setW(e.msegs.children[0].firstChild, 0);
+    gpus.forEach((g, i) => {
+      const known = g.mem_used != null && g.mem_total;
+      setW(e.msegs.children[i].firstChild, known ? Math.min(100, 100 * g.mem_used / g.mem_total) : 0);
+      e.msegs.children[i].title = `GPU${g.index}: ${known ? `${gi1(g.mem_used)} / ${gi1(g.mem_total)} · ${gi1(Math.max(0, g.mem_total - g.mem_used))} free` : 'N/A'}`;
+    });
     e.mv.textContent = tot ? `${gi1(used)} / ${gi1(tot)}` : '—';
-    e.mf.textContent = tot ? `${gi1(Math.max(0, tot - used))} free · ${Math.round(100 * used / tot)}%` : '';
+    // under the bar: each GPU's own use below its segment; with one GPU, or too many to fit, what is free in all
+    const split = gpus.length > 1 && gpus.length <= 4;
+    e.mf.parentElement.classList.toggle('split', split);
+    if (split) setHTML(e.mf, gpus.map(g => `<span>${g.mem_used == null ? 'N/A' : gi1(g.mem_used)}</span>`).join(''));
+    else setHTML(e.mf, tot ? `${gi1(Math.max(0, tot - used))} free · ${Math.round(100 * used / tot)}%` : '');
     // power / temp
     const pows = gpus.map(g => g.power).filter(v => v != null);
     const lims = gpus.map(g => g.power_limit).filter(v => v != null);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.10.3
+
+The collector is unchanged: locked machines need no update.
+
+### Changed
+- **GPU memory is shown per GPU on the cards.** A machine with several GPUs had one bar for all its memory, so a full GPU beside an empty one looked half full. The bar now has one segment per GPU, like the usage bar, with each GPU's own use under it (up to four GPUs) and its total and free memory when you point at it. The machine's sum stays above the bar.
+
 ## 2.10.2
 
 The collector is unchanged: locked machines need no update.
