@@ -33,10 +33,10 @@
   #hosts{padding:6px 0 20px}
   .host{margin:10px 12px;border:1px solid #2a3139;border-left:4px solid var(--green);border-radius:8px;background:#0d1013;overflow:hidden}
   .host.off{border-left-color:var(--red)} .host.wait{border-left-color:var(--yellow)}
-  .hh{display:grid;box-sizing:border-box;align-items:center;align-content:start;gap:6px 18px;padding:10px 14px;background:#141a21;cursor:pointer;user-select:none;
-      grid-template-columns:30px minmax(150px,1.1fr) minmax(140px,1fr) minmax(170px,1.3fr) minmax(220px,1.7fr) 150px 170px minmax(90px,.8fr) 54px}
-  .hh:hover{background:#18202a}
-  .hh .tg{color:var(--dim);font-size:12px}
+  .hh{display:grid;box-sizing:border-box;align-items:center;align-content:start;gap:6px 18px;padding:10px 14px;background:#141a21;user-select:none;
+      grid-template-columns:46px minmax(150px,1.1fr) minmax(140px,1fr) minmax(170px,1.3fr) minmax(220px,1.7fr) 150px 170px minmax(90px,.8fr) 54px}
+  .hh .tg{font:inherit;font-size:12px;line-height:1;color:var(--dim);background:none;border:1px solid #2b3a44;border-radius:5px;padding:5px 6px;cursor:pointer}
+  .hh .tg:hover{color:var(--cyan);background:#17303a}
   .hh .drag{color:#56606b;cursor:grab;padding:0 4px 0 0;font-size:14px}
   .hh .drag:hover{color:var(--fg)}
   .host.dragging{opacity:.4}
@@ -99,7 +99,7 @@
   .host.nodata .hh .mt,.host.nodata .hh .kv,.host.nodata .hh .badge-c{display:none}
   .host.nogpu .hh .mt.gpu,.host.nogpu .hh .mt.mem,.host.nogpu .hh .pw{visibility:hidden}
   @media (max-width:1250px){
-    .hh{grid-template-columns:30px 1fr 1fr 54px}
+    .hh{grid-template-columns:46px 1fr 1fr 54px}
     .hh .badge-c{grid-column:2 / span 2} .hh .mt,.hh .kv,.hh .st,.hh .err{grid-column:2 / span 2}
     .hh .acts{grid-row:1;grid-column:4}
   }
@@ -636,8 +636,8 @@
         sec.className = 'host wait' + (S.expanded[h] ? '' : ' collapsed');
         sec.id = id(h);
         sec.innerHTML = `
-          <div class="hh" title="click to show / hide details">
-            <span><span class="drag" draggable="true" title="drag to reorder">⠿</span><span class="tg">${S.expanded[h] ? '▼' : '▶'}</span></span>
+          <div class="hh">
+            <span><span class="drag" draggable="true" title="drag to reorder">⠿</span><button type="button" class="tg" title="show / hide details" aria-label="show or hide details" aria-expanded="${!!S.expanded[h]}">${S.expanded[h] ? '▼' : '▶'}</button></span>
             <div><div class="hn">${esc(h)}</div><div class="addr">${esc(h)}</div></div>
             <div class="badge-c"><span class="badge no">…</span></div>
             <div class="mt gpu"><div class="ml"><span>GPU</span><b class="gv">—</b></div><div class="segs"><div class="track"><div class="fill" style="width:0"></div></div></div></div>
@@ -652,7 +652,7 @@
           </div>
           <div class="body"><div class="devs"></div><div class="eff"></div><div class="note"></div><div class="charts"></div>
             <table class="procs"><colgroup><col style="width:9ch"><col style="width:12ch"><col style="width:5ch"><col style="width:9ch"><col style="width:17ch"><col style="width:8ch"><col style="width:11ch"><col></colgroup><tbody></tbody></table></div>`;
-        sec.querySelector('.hh').onclick = () => setExpanded(h, !S.expanded[h]);
+        sec.querySelector('.tg').onclick = () => setExpanded(h, !S.expanded[h]);
         wireDrag(sec, h);
         sec.querySelector('.op').onclick = ev => { ev.stopPropagation(); openWin(h); };
         sec.querySelector('.rm').onclick = ev => { ev.stopPropagation(); if (confirmRemove(h)) removeHost(h); };
@@ -693,10 +693,14 @@
   }
   function setExpanded(h, on){
     S.expanded[h] = on;
-    store.set('expanded', S.expanded);
+    // each tab keeps its own open cards, also when it reloads after a hub update. The shared copy is only what a new
+    // tab starts with; one machine at a time is changed in it, so a tab left open for days can't bring its cards back
+    try { sessionStorage.setItem('gpuwatch.expanded', JSON.stringify(S.expanded)); } catch(e) {}
+    store.set('expanded', Object.assign(store.get('expanded', {}) || {}, {[h]: on}));
     const e = S.el[h]; if (!e) return;
     e.sec.classList.toggle('collapsed', !on);
-    e.sec.querySelector('.tg').textContent = on ? '▼' : '▶';
+    const tg = e.sec.querySelector('.tg');
+    tg.textContent = on ? '▼' : '▶'; tg.setAttribute('aria-expanded', on);
     if (on) { seed(h); render(h); }
   }
   // removal asks via a second click within 3 s instead of a blocking dialog
@@ -1653,7 +1657,10 @@
 
   // ---------- init ----------
   (async () => {
-    S.expanded = store.get('expanded', {});
+    let own = null;
+    try { own = JSON.parse(sessionStorage.getItem('gpuwatch.expanded')); } catch(e) {}
+    S.expanded = own || store.get('expanded', {}) || {};
+    try { sessionStorage.setItem('gpuwatch.expanded', JSON.stringify(S.expanded)); } catch(e) {}
     S.interval = store.get('interval', 1000);
     const compact = store.get('compact', false);
     document.getElementById('interval').value = String(S.interval);
