@@ -720,6 +720,8 @@
   // ---------- render ----------
   // what the memory bar measures: an NVIDIA GPU without its own memory (DGX Spark) reports the system's
   const isUnified = j => j.kind === 'nvidia' && (j.gpus || []).some(g => g.unified_total != null);
+  // colour of a GPU temperature; Apple's chips are made to run hotter
+  const heat = (kind, t) => { const hot = kind === 'apple' ? 100 : 85; return t >= hot ? 'r' : t >= hot - 10 ? 'y' : 'g'; };
   const memLabel = (j, own) => j.kind === 'apple' ? 'GPU MEM (wired)' : isUnified(j) ? 'UNIFIED MEM' : own || 'VRAM';
   // swap and memory pressure of a machine
   const swapTxt = ho => ho.swap_used == null ? 'N/A' : ho.swap_total ? `${gi1(ho.swap_used)} / ${gi1(ho.swap_total)}` : 'none';
@@ -729,16 +731,17 @@
     const L1 = `<span class="c">Device ${esc(g.index)}</span> [${esc(g.name)}]` + (g.bus ? ` <span class="m">${esc(g.bus)}</span>` : '') +
                (('pcie_rx' in g) ? ` <span class="m">RX:</span> ${pad(bw(g.pcie_rx), 10)} <span class="m">TX:</span> ${bw(g.pcie_tx)}` : '');
     const mhz = v => v == null ? 'N/A' : Math.round(v) + 'MHz';
+    const temp = g.temp == null ? 'N/A' : `<span class="${heat(kind, g.temp)}">${Math.round(g.temp)}°C</span>`;
+    const tpad = ' '.repeat(Math.max(1, 6 - (g.temp == null ? 3 : String(Math.round(g.temp)).length + 2)));
     let L2;
     if (kind === 'apple') {
       const therm = g.thermal ? esc(g.thermal) : 'N/A';
-      L2 = `<span class="c">GPU</span> ${pad(mhz(g.clock_gr), 8)} <span class="c">THERMAL</span> ${pad(therm, 9)} ` +
+      L2 = `<span class="c">GPU</span> ${pad(mhz(g.clock_gr), 8)} <span class="c">TEMP</span> ${temp}${tpad}<span class="c">THERMAL</span> ${pad(therm, 9)} ` +
            `<span class="c">POW</span> ${g.power == null ? 'N/A' : g.power.toFixed(1) + ' W'}   ` +
            `<span class="c">UNIFIED</span> ${gi1(g.unified_total)}`;
     } else {
-      const temp = g.temp == null ? 'N/A' : `<span class="${g.temp >= 85 ? 'r' : g.temp >= 75 ? 'y' : 'g'}">${Math.round(g.temp)}°C</span>`;
       L2 = `<span class="c">GPU</span> ${pad(mhz(g.clock_gr), 8)} <span class="c">MEM</span> ${pad(mhz(g.clock_mem), 8)} ` +
-           `<span class="c">TEMP</span> ${temp}${' '.repeat(Math.max(1, 6 - (g.temp == null ? 3 : String(Math.round(g.temp)).length + 2)))}` +
+           `<span class="c">TEMP</span> ${temp}${tpad}` +
            `<span class="c">FAN</span> ${pad(g.fan == null ? 'N/A' : Math.round(g.fan) + '%', 5)} ` +
            `<span class="c">POW</span> ${val(g.power, '', 3)} / ${g.power_limit == null ? 'N/A' : Math.round(g.power_limit)} W` +
            ((g.enc != null || g.dec != null) ? `  <span class="c">ENC</span> ${pad(g.enc == null ? 'N/A' : Math.round(g.enc) + '%', 4)} <span class="c">DEC</span> ${g.dec == null ? 'N/A' : Math.round(g.dec) + '%'}` : '');
@@ -1207,9 +1210,9 @@
     let tline;
     // one reading per GPU, in GPU order, each in its own colour (a GPU with no reading shows as a dash)
     if (temps.length) tline = '<span class="tl">' + gpus.map(g => g.temp == null ? '<span class="d">–</span>'
-      : `<span class="${g.temp >= 85 ? 'r' : g.temp >= 75 ? 'y' : 'g'}">${Math.round(g.temp)}</span>`).join(' ') + '<span class="d">°C</span></span>';
+      : `<span class="${heat(j.kind, g.temp)}">${Math.round(g.temp)}</span>`).join(' ') + '<span class="d">°C</span></span>';
     else tline = j.kind === 'apple' ? (gpus[0] && gpus[0].thermal ? esc(gpus[0].thermal) : 'N/A') : 'N/A';
-    e.pw.innerHTML = gpus.length ? `<span class="k">POW</span>${pw}<br><span class="k">${j.kind === 'apple' ? 'THRM' : 'TEMP'}</span>${tline}` : '';
+    e.pw.innerHTML = gpus.length ? `<span class="k">POW</span>${pw}<br><span class="k">${j.kind === 'apple' && !temps.length ? 'THRM' : 'TEMP'}</span>${tline}` : '';
     // host CPU / RAM
     const ho = j.host || {};
     const chips = serviceChips(j);

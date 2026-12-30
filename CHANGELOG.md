@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.11.0
+
+The collector changed: locked machines show `Collector needs updating` until you update them. They keep working in between. Only Macs gain something from it.
+
+### Added
+- **Temperatures on Apple Silicon.** GPU and CPU temperature of a Mac, on the card, in the detail window and graphs, in Prometheus, Home Assistant and `/api/summary`. They are read from the chip's own sensors through the system management controller, which any user may do: no sudo rule and nothing to install. Each is the average of that part's sensors.
+- `GPUWATCH_ALERT_MAC_GPU_TEMP` (default 100): the temperature alert for Macs, whose chips are made to run hotter than graphics cards. `GPUWATCH_ALERT_GPU_TEMP` now applies to the other machines only.
+
 ## 2.10.3
 
 The collector is unchanged: locked machines need no update.

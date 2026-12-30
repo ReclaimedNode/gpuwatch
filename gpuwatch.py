@@ -11,7 +11,8 @@ This one file is both halves:
                          only read for the pinned services and never run.
       NVIDIA (Linux):        nvidia-smi (plus /proc/meminfo where the GPU shares the system's memory: DGX Spark)
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
-                             top (processes, CPU, RAM), powermetrics (clock/power, root only)
+                             top (processes, CPU, RAM), the SMC (chip temperatures),
+                             powermetrics (clock/power, root only)
       Memory pressure:       /proc/meminfo and /proc/pressure/memory on Linux; sysctl on macOS
       CPU (any machine):     /proc/stat, /proc/cpuinfo, /sys cpufreq and hwmon on Linux; top and sysctl on macOS
 
@@ -62,10 +63,10 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.10.3"
+VERSION = "2.11.0"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
-COLLECTOR_REV = 3
+COLLECTOR_REV = 4
 # Public half of the key that releases of the collector are signed with ("ssh-ed25519 AAAA..."). Empty: no signed
 # updates. A machine does not go by this line: it trusts the key in its own ~/.gpuwatch/update-key and nothing else.
 RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ5BB+qMNHWrwSxWBr53iXOTugxFxEUDUeM6m6pUK+I"
@@ -697,19 +698,125 @@ class Nvidia:
 
 # ----------------------------------------------------------------------------- Apple Silicon
 
+class MacTemps:
+    """GPU and CPU temperature of an Apple Silicon Mac, from the system management controller (AppleSMC).
+
+    Read only, and any user may do it: no sudo and nothing to install. The chip has many sensors, named by a
+    four-letter key: Tg.. sit on the GPU, Tp.. and Te.. on the CPU's cores. Which ones exist differs per chip, so
+    they are looked up once at the start. A temperature here is the average of its sensors.
+    """
+    # one message to the SMC, the 80-byte SMCKeyData_t: key, data size, data type, command, index, value
+    SIZE, KEY, DSIZE, DTYPE, RESULT, COMMAND, INDEX, VALUE = 80, 0, 28, 32, 40, 42, 44, 48
+    READ, BY_INDEX, INFO = 5, 8, 9
+    GROUPS = {"Tg": "gpu", "Tp": "cpu", "Te": "cpu"}
+
+    def __init__(self, call=None):
+        self.call = call or self._open()
+        self.keys = {"gpu": [], "cpu": []}
+        if self.call:
+            self._find()
+
+    @staticmethod
+    def _open():
+        """A function that sends one message to the SMC and returns its answer (None if refused), or None."""
+        import ctypes                   # here, not at the top: only a Mac needs it
+        kit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        me = ctypes.c_uint.in_dll(ctypes.CDLL("/usr/lib/libSystem.B.dylib"), "mach_task_self_").value
+        u32, ptr = ctypes.c_uint32, ctypes.c_void_p
+        kit.IOServiceMatching.restype, kit.IOServiceMatching.argtypes = ptr, [ctypes.c_char_p]
+        kit.IOServiceGetMatchingServices.argtypes = [u32, ptr, ctypes.POINTER(u32)]
+        kit.IOIteratorNext.restype, kit.IOIteratorNext.argtypes = u32, [u32]
+        kit.IOServiceOpen.argtypes = [u32, u32, u32, ctypes.POINTER(u32)]
+        kit.IOServiceClose.argtypes = kit.IOObjectRelease.argtypes = [u32]
+        kit.IOConnectCallStructMethod.argtypes = [u32, u32, ptr, ctypes.c_size_t, ptr, ctypes.POINTER(ctypes.c_size_t)]
+
+        def sender(conn):
+            def call(msg):
+                out, size = ctypes.create_string_buffer(MacTemps.SIZE), ctypes.c_size_t(MacTemps.SIZE)
+                if kit.IOConnectCallStructMethod(conn, 2, bytes(msg), MacTemps.SIZE, out, ctypes.byref(size)):
+                    return None
+                return out.raw
+            return call
+
+        it = u32(0)
+        if kit.IOServiceGetMatchingServices(0, kit.IOServiceMatching(b"AppleSMC"), ctypes.byref(it)):
+            return None
+        found = None
+        while True:
+            service = kit.IOIteratorNext(it)
+            if not service:
+                break
+            conn = u32(0)
+            if found is None and not kit.IOServiceOpen(service, me, 0, ctypes.byref(conn)):
+                call = sender(conn.value)
+                if MacTemps._count(call):       # several services can match: keep the one that knows its keys
+                    found = call
+                else:
+                    kit.IOServiceClose(conn)
+            kit.IOObjectRelease(service)
+        kit.IOObjectRelease(it)
+        return found
+
+    @staticmethod
+    def _message(command, key=0, size=0, index=0):
+        msg = bytearray(MacTemps.SIZE)
+        struct.pack_into("<I", msg, MacTemps.KEY, key)
+        struct.pack_into("<I", msg, MacTemps.DSIZE, size)
+        struct.pack_into("<B", msg, MacTemps.COMMAND, command)
+        struct.pack_into("<I", msg, MacTemps.INDEX, index)
+        return msg
+
+    @classmethod
+    def _ask(cls, call, *args, **kw):
+        out = call(cls._message(*args, **kw))
+        return out if out and len(out) == cls.SIZE and out[cls.RESULT] == 0 else None
+
+    @classmethod
+    def _count(cls, call):
+        """How many keys this SMC has (0: not an SMC that answers)."""
+        out = cls._ask(call, cls.READ, int.from_bytes(b"#KEY", "big"), 4)
+        return min(int.from_bytes(out[cls.VALUE:cls.VALUE + 4], "big"), 20000) if out else 0
+
+    def _find(self):
+        for i in range(self._count(self.call)):
+            out = self._ask(self.call, self.BY_INDEX, index=i)
+            if not out:
+                continue
+            key = struct.unpack_from("<I", out, self.KEY)[0]
+            group = self.GROUPS.get(key.to_bytes(4, "big")[:2].decode("latin-1"))
+            info = self._ask(self.call, self.INFO, key) if group else None
+            if info and struct.unpack_from("<II", info, self.DSIZE) == (4, int.from_bytes(b"flt ", "big")):
+                self.keys[group].append(key)
+
+    def read(self):
+        """{"gpu": degrees C or None, "cpu": the same}"""
+        res = {}
+        for group, keys in self.keys.items():
+            vals = []
+            for key in keys:
+                out = self._ask(self.call, self.READ, key, 4)
+                v = struct.unpack_from("<f", out, self.VALUE)[0] if out else 0.0
+                if 5 < v < 130:                 # a sensor of a part that is switched off reads 0
+                    vals.append(v)
+            res[group] = round(sum(vals) / len(vals), 1) if vals else None
+        return res
+
+
 class Apple:
     def __init__(self, nprocs=10):
         self.nprocs = nprocs
         self.memsize = int(num(run(["sysctl", "-n", "hw.memsize"])) or 0)
         self.chip = run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or "Apple Silicon"
         sc = lambda k: int(num(run(["sysctl", "-n", k])) or 0) or None
-        # performance and efficiency cores (hw.perflevel0 / 1); clock and temperature would need root, so none
+        # performance and efficiency cores (hw.perflevel0 / 1); the clock would need root, so none
         self.cpu_static = {"model": self.chip, "cores": sc("hw.physicalcpu"), "threads": sc("hw.logicalcpu"),
                            "p_cores": sc("hw.perflevel0.physicalcpu"), "e_cores": sc("hw.perflevel1.physicalcpu")}
         self.lock = threading.Lock()
         self.pm = {}
+        self.temps = {}
         self.top = {"procs": [], "cpu": None, "mem_used": None}
         threading.Thread(target=self._top_loop, daemon=True).start()
+        threading.Thread(target=self._temp_loop, daemon=True).start()
         # powermetrics needs root: run directly as root, or via passwordless sudo if allowed
         self.pm_cmd = None
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -726,6 +833,20 @@ class Apple:
         # macOS default when unset: about 2/3 of RAM up to 36 GB, about 3/4 above that
         frac = 0.75 if self.memsize > 36 * GiB else 2.0 / 3.0
         return int(self.memsize * frac), True
+
+    def _temp_loop(self):
+        try:
+            smc = MacTemps()
+        except Exception:
+            return                      # no temperatures; everything else still works
+        while any(smc.keys.values()):
+            try:
+                temps = smc.read()
+            except Exception:
+                temps = {}
+            with self.lock:
+                self.temps = temps
+            time.sleep(1)
 
     def _top_loop(self):
         while True:
@@ -799,7 +920,7 @@ class Apple:
         cores = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
         limit, is_default = self.wired_limit()
         with self.lock:
-            pm, top = dict(self.pm), dict(self.top)
+            pm, top, temps = dict(self.pm), dict(self.top), dict(self.temps)
         gpu = {
             "index": 0, "name": self.chip,
             "util": stats.get("Device Utilization %"),
@@ -809,14 +930,14 @@ class Apple:
             "mem_in_use": stats.get("In use system memory"),
             "mem_total": limit, "mem_total_is_default": is_default,
             "unified_total": self.memsize,
-            "temp": None, "thermal": pm.get("thermal"),
+            "temp": temps.get("gpu"), "thermal": pm.get("thermal"),
             "power": pm.get("power"), "power_limit": None,
             "fan": None, "clock_gr": pm.get("freq"), "clock_mem": None,
             "bus": ("%d-core GPU" % int(cores.group(1))) if cores else "Unified memory",
         }
         host = dict(top.get("pressure") or NO_PRESSURE, cpu=top["cpu"], mem_used=top["mem_used"], mem_total=self.memsize)
         cpu = dict(self.cpu_static, util=None if top["cpu"] is None else round(min(100.0, top["cpu"]), 1),
-                   per_core=[], clock=None, clock_max=None, temp=None, load=load_avg())
+                   per_core=[], clock=None, clock_max=None, temp=temps.get("cpu"), load=load_avg())
         return {"kind": "apple", "host": host, "cpu": cpu, "gpus": [gpu], "procs": top["procs"],
                 "power_metrics": bool(pm)}
 
@@ -869,7 +990,7 @@ class Demo:
                        "util": round(sum(per) / len(per), 1), "per_core": [] if apple else per,
                        "clock": None if apple else round(clk + (clk_max - clk) * min(1.0, util / 40)),
                        "clock_max": None if apple else clk_max,
-                       "temp": None if apple else round(temp + util * 0.6 + random.uniform(-1, 1), 1),
+                       "temp": round((temp or 36) + util * 0.6 + random.uniform(-1, 1), 1),
                        "load": [round(threads * util / 100 * f, 2) for f in (1.0, 0.92, 0.85)]}
         snap["host"]["cpu"] = snap["cpu"]["util"]
         # the Mac with little memory runs short of it now and then, so the demo shows what that looks like
@@ -922,7 +1043,7 @@ class Demo:
             return {"kind": "apple", "host": {"cpu": 11.0 + random.uniform(-2, 2), "mem_used": int(31.5 * GiB), "mem_total": 36 * GiB},
                     "gpus": [{"index": 0, "name": "Apple M5 Max", "util": round(util), "mem_used": int(17.2 * GiB), "mem_in_use": int(1.1 * GiB),
                               "mem_total": int(24 * GiB), "mem_total_is_default": True, "unified_total": 36 * GiB,
-                              "temp": None, "thermal": "Nominal", "power": round(4 + util * 0.4, 1), "power_limit": None,
+                              "temp": round(41 + util * 0.4, 1), "thermal": "Nominal", "power": round(4 + util * 0.4, 1), "power_limit": None,
                               "fan": None, "clock_gr": 1296 if util > 5 else 338, "clock_mem": None, "bus": "32-core GPU"}],
                     "procs": [{"pid": 912, "user": "llm", "cpu": 35.0, "host_mem": int(9.8 * GiB), "dev": None, "type": "Unified", "gpu_mem": None,
                                "command": "/opt/homebrew/bin/llama-server -m models/gemma-4-12b-it-Q4_K_M.gguf --port 8001"},
@@ -955,7 +1076,7 @@ class Demo:
                      "mem_used": int(212.4 * GiB + 2 * GiB * math.sin(t / 9)),
                      "mem_in_use": int(3 * GiB), "mem_total": 240000 * MiB,
                      "mem_total_is_default": False, "unified_total": 256 * GiB,
-                     "temp": None, "thermal": "Nominal", "power": round(40 + util * 0.9, 1),
+                     "temp": round(39 + util * 0.4, 1), "thermal": "Nominal", "power": round(40 + util * 0.9, 1),
                      "power_limit": None, "fan": None, "clock_gr": 1380 if util > 5 else 338,
                      "clock_mem": None, "bus": "80-core GPU"}]
             procs = [
@@ -2700,6 +2821,7 @@ class Alerts:
         self.click = click if re.match(r"^https?://", click) else ""
         self.offline = max(30.0, _env_float("GPUWATCH_ALERT_OFFLINE_SECONDS", 120))
         self.hot = _env_float("GPUWATCH_ALERT_GPU_TEMP", 85)              # 0 = off
+        self.hot_mac = _env_float("GPUWATCH_ALERT_MAC_GPU_TEMP", 100)     # Apple's chips are made to run hotter
         off = lambda name: env(name, "1").strip().lower() in ("0", "false", "no", "off")
         self.gpu_lost = not off("GPUWATCH_ALERT_GPU_LOST")                # a card that stopped reporting
         self.fan_stopped = not off("GPUWATCH_ALERT_FAN")                  # a fan at 0 % on a card that is hot
@@ -2801,12 +2923,13 @@ class Alerts:
                 elif "off" in (crit, warn):
                     out.append((False, "%s has enough memory again" % name, detail, "white_check_mark"))
             temps = [(fnum(g.get("temp")), g.get("index")) for g in _dicts(snap.get("gpus")) if fnum(g.get("temp")) is not None]
-            if temps and self.hot > 0:
+            hot = self.hot_mac if snap.get("kind") == "apple" else self.hot
+            if temps and hot > 0:
                 t, idx = max(temps, key=lambda x: x[0])
-                ch = self._changed((target, "hot"), t >= self.hot, t <= self.hot - self.COOLER, now, self.HOT, self.CLEAR)
+                ch = self._changed((target, "hot"), t >= hot, t <= hot - self.COOLER, now, self.HOT, self.CLEAR)
                 which = "GPU %s" % idx if len(temps) > 1 else "The GPU"
                 if ch == "on":
-                    out.append((True, "%s: GPU at %d°C" % (name, round(t)), "%s has been at %d°C or more for a minute." % (which, round(self.hot)), "fire"))
+                    out.append((True, "%s: GPU at %d°C" % (name, round(t)), "%s has been at %d°C or more for a minute." % (which, round(hot)), "fire"))
                 elif ch == "off":
                     out.append((False, "%s: GPU cooled down" % name, "The hottest GPU is at %d°C." % round(t), "white_check_mark"))
             gpus = _dicts(snap.get("gpus"))
