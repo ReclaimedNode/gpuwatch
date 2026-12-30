@@ -456,10 +456,52 @@ class CpuStats(unittest.TestCase):
         apple = gw.Demo("apple").collect()
         apple.update(hostname="mac", ts=time.time())
         one = gw.summary_one("10.0.0.40", apple, None)
-        self.assertEqual((one["cpu_temp_c"], one["cpu_clock_mhz"]), (None, None))
+        self.assertEqual(one["cpu_temp_c"], round(apple["cpu"]["temp"]))
+        self.assertEqual(one["temp_max_c"], round(apple["gpus"][0]["temp"]))
+        self.assertIsNone(one["cpu_clock_mhz"])
         old = dict(apple, cpu=None)          # a collector from before CPU details
         self.assertIsNone(gw.summary_one("10.0.0.40", old, None)["load_1m"])
         self.assertNotIn("host_load1", gw.prometheus([("10.0.0.40", old, None)]).decode())
+
+
+class FakeSMC:
+    """Answers like AppleSMC: a table of (key, type, value bytes)."""
+    def __init__(self, table):
+        self.table = table
+
+    def __call__(self, msg):
+        assert len(msg) == 80
+        out = bytearray(80)
+        key, index = struct.unpack_from("<I", msg, 0)[0], struct.unpack_from("<I", msg, 44)[0]
+        rows = {int.from_bytes(k, "big"): (t, v) for k, t, v in self.table}
+        if msg[42] == 8:
+            struct.pack_into("<I", out, 0, int.from_bytes(self.table[index][0], "big"))
+        elif key == int.from_bytes(b"#KEY", "big"):
+            out[48:52] = len(self.table).to_bytes(4, "big")
+        elif key not in rows:
+            out[40] = 0x84                      # no such key
+        elif msg[42] == 9:
+            struct.pack_into("<II", out, 28, len(rows[key][1]), int.from_bytes(rows[key][0], "big"))
+        elif msg[42] == 5:
+            assert struct.unpack_from("<I", msg, 28)[0] == len(rows[key][1])
+            out[48:48 + len(rows[key][1])] = rows[key][1]
+        return bytes(out)
+
+
+class MacTemperatures(unittest.TestCase):
+    F = staticmethod(lambda v: struct.pack("<f", v))
+
+    def test_average_per_part(self):
+        F = self.F
+        smc = gw.MacTemps(FakeSMC([(b"Tg05", b"flt ", F(50)), (b"Tg0D", b"flt ", F(60)), (b"Tg0L", b"flt ", F(0)),
+                                   (b"Tp01", b"flt ", F(40.5)), (b"Te05", b"flt ", F(41.5)),
+                                   (b"Tp0X", b"ui8 ", b"\x07"), (b"TB0T", b"flt ", F(25)), (b"FNum", b"ui8 ", b"\x02")]))
+        self.assertEqual({k: len(v) for k, v in smc.keys.items()}, {"gpu": 3, "cpu": 2})
+        self.assertEqual(smc.read(), {"gpu": 55.0, "cpu": 41.0})
+
+    def test_no_sensors(self):
+        self.assertEqual(gw.MacTemps(FakeSMC([(b"FNum", b"ui8 ", b"\x02")])).read(), {"gpu": None, "cpu": None})
+        self.assertEqual(gw.MacTemps(lambda msg: None).read(), {"gpu": None, "cpu": None})
 
 
 class History(unittest.TestCase):
@@ -1096,7 +1138,7 @@ class FakeNtfy:
 
 class NtfyAlerts(unittest.TestCase):
     def alerts(self, url="https://ntfy.sh/lab-alerts", **env):
-        keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": "",
+        keep = {"GPUWATCH_NTFY_TOKEN": "", "GPUWATCH_NTFY_CLICK": "", "GPUWATCH_ALERT_OFFLINE_SECONDS": "", "GPUWATCH_ALERT_GPU_TEMP": "", "GPUWATCH_ALERT_MAC_GPU_TEMP": "",
                 "GPUWATCH_ALERT_GPU_LOST": "", "GPUWATCH_ALERT_FAN": "", "GPUWATCH_ALERT_MINER": "", "GPUWATCH_ALERT_REJECTED_PERCENT": ""}
         with mock.patch.dict(os.environ, dict(keep, **env)), mock.patch("sys.stderr"):
             return gw.Alerts(None, url, start=False)
@@ -1141,6 +1183,11 @@ class NtfyAlerts(unittest.TestCase):
         self.assertEqual(self.play(self.alerts(), steps), [(120, "rig: GPU at 88°C"), (330, "rig: GPU cooled down")])
         self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="0"), steps), [])
         self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_GPU_TEMP="90"), steps), [])
+        # a Mac has a limit of its own
+        mac = lambda temp: dict(self.snap(temp=temp), kind="apple")
+        self.assertEqual(self.play(self.alerts(), [(60, mac(60)), (300, mac(95))]), [])
+        self.assertEqual(self.play(self.alerts(), [(60, mac(60)), (90, mac(103))]), [(120, "rig: GPU at 103°C")])
+        self.assertEqual(self.play(self.alerts(GPUWATCH_ALERT_MAC_GPU_TEMP="0"), [(60, mac(60)), (90, mac(103))]), [])
 
     @staticmethod
     def rig(n=4, expected=4, fan=60, temp=65):

@@ -32,7 +32,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 - **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
 - **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
 - **DGX Spark (GB10)** and other NVIDIA GPUs that share the system's memory: `nvidia-smi` reports no memory for them, so the bar shows the machine's unified memory (all of it in use, by CPU and GPU). Per-process GPU memory still comes from `nvidia-smi`.
-- **Apple Silicon** via `ioreg`/`top` (plus `powermetrics` when allowed): GPU utilization, GPU-allocated memory against the wired limit (`iogpu.wired_limit_mb`), clock, power and thermal state.
+- **Apple Silicon** via `ioreg`/`top` and the chip's temperature sensors (plus `powermetrics` when allowed): GPU and CPU temperature, GPU utilization, GPU-allocated memory against the wired limit (`iogpu.wired_limit_mb`), clock, power and thermal state.
 - **Service detection:** finds model and media servers by their APIs.
 
   | Server | Shows |
@@ -139,6 +139,7 @@ Want to look around first? Set `GPUWATCH_DEMO_FLEET=1` in `.env` to get seven si
 | `GPUWATCH_NTFY_CLICK` | none | page to open when an alert is tapped, e.g. this dashboard's address |
 | `GPUWATCH_ALERT_OFFLINE_SECONDS` | `120` | how long a machine must be silent before it counts as offline (at least 30) |
 | `GPUWATCH_ALERT_GPU_TEMP` | `85` | GPU temperature in °C that triggers an alert after a minute; `0` = off |
+| `GPUWATCH_ALERT_MAC_GPU_TEMP` | `100` | The same for Macs, whose chips are made to run hotter; `0` = off |
 | `GPUWATCH_ALERT_GPU_LOST` | on | alert when a machine reports fewer GPUs than it has before, for a minute; `0` = off |
 | `GPUWATCH_ALERT_FAN` | on | alert when a GPU at 70°C or more has its fan at 0% for a minute; `0` = off |
 | `GPUWATCH_ALERT_MINER` | on | alert when a machine that was mining has had no hashrate for 5 minutes; `0` = off |
