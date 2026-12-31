@@ -63,7 +63,7 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.11.0"
+VERSION = "2.11.1"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
 COLLECTOR_REV = 4
@@ -3272,8 +3272,10 @@ class Auth:
         return hmac.compare_digest(header[7:].strip().encode(), self.api_token.encode())
 
 
+ICON_LINKS = """<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">"""
 LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>gpuwatch · sign in</title><style>
+<title>gpuwatch · sign in</title>{{ICONS}}<style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0c0e;color:#e4e4e4;
 font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 form{background:#141a21;border:1px solid #2a3139;border-left:4px solid #3fdc5d;border-radius:8px;padding:26px 28px;width:320px}
@@ -3288,11 +3290,11 @@ CODE_FIELD = ('<input style="margin-top:8px" type="text" name="code" placeholder
 NEEDS_HTTPS = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>gpuwatch</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0c0e;
 color:#e4e4e4;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"><p style="max-width:420px;line-height:1.5">This address is not
-encrypted, so gpuwatch does not take sign-ins here. Use its https address.</p></body></html>"""
+encrypted, so gpuwatch does not take sign-ins here. Use its https address.</p></body></html>""".replace("</title>", "</title>" + ICON_LINKS)
 
 
 def login_page(err="", code=False):
-    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").replace("{{CODE}}", CODE_FIELD if code else "").encode()
+    return LOGIN_PAGE.replace("{{ERR}}", '<div class="e">%s</div>' % err if err else "").replace("{{CODE}}", CODE_FIELD if code else "").replace("{{ICONS}}", ICON_LINKS).encode()
 
 
 # ----------------------------------------------------------------------------- Prometheus / Homepage
@@ -3513,6 +3515,9 @@ class Handler(BaseHTTPRequestHandler):
                 cls._script_hash = "'none'"
         return cls._script_hash
 
+    # the tab icon, for the sign-in page too: the only files served without a session, by exact name
+    ICONS = {"/favicon.svg": "image/svg+xml", "/favicon.ico": "image/x-icon", "/apple-touch-icon.png": "image/png"}
+
     def _send(self, code, body, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         squeeze = (len(data) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "")
@@ -3521,7 +3526,7 @@ class Handler(BaseHTTPRequestHandler):
             data = gzip.compress(data, 5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "public, max-age=86400" if code == 200 and ctype in self.ICONS.values() else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
@@ -3596,6 +3601,13 @@ class Handler(BaseHTTPRequestHandler):
         a = self.hub
         if path == "/healthz":
             self._send(200, {"ok": True})
+            return
+        if path in self.ICONS:
+            try:
+                with open(os.path.join(HERE, "icons", path[1:]), "rb") as f:
+                    self._send(200, f.read(), self.ICONS[path])
+            except OSError:
+                self._send(404, {"error": "not found"})
             return
         if path == "/login":
             two = bool(a.auth.totp_secret)

@@ -1382,6 +1382,17 @@ class HubHttp(unittest.TestCase):
         self.assertNotIn(gw.VERSION.encode(), self.req("GET", "/login")[2])    # not shown before signing in
         self.assertNotIn("'unsafe-inline'; style", h["Content-Security-Policy"].split("script-src")[1].split(";")[0])
 
+    def test_tab_icon_is_served_without_signing_in(self):
+        for path, ctype, magic in (("/favicon.svg", "image/svg+xml", b"<svg"), ("/favicon.ico", "image/x-icon", b"\0\0\1\0"),
+                                   ("/apple-touch-icon.png", "image/png", b"\x89PNG")):
+            st, h, body = self.req("GET", path)
+            self.assertEqual((st, h["Content-Type"]), (200, ctype))
+            self.assertTrue(body.startswith(magic))
+            self.assertIn("max-age", h["Cache-Control"])
+            for page in (self.req("GET", "/login")[2], self.req("GET", "/", headers={"Cookie": self.cookie})[2], gw.NEEDS_HTTPS.encode()):
+                self.assertIn(b'href="%s"' % path.encode(), page)
+        self.assertEqual(self.req("GET", "/icons/favicon.svg")[0], 401)       # only those names, nothing else
+
     def test_nothing_about_versions_before_signing_in(self):
         st, h, _ = self.req("GET", "/healthz")
         self.assertEqual(h["Server"].strip(), "gpuwatch")

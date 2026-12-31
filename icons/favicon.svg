@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- a GPU chip with load bars; drawn on a 2-unit grid so it stays sharp at 16 px -->
+  <path fill="#1d9a2c" d="M8 0h4v32h-4zM0 8h32v4H0zM14 0h4v32h-4zM0 14h32v4H0zM20 0h4v32h-4zM0 20h32v4H0z"/>
+  <rect x="4" y="4" width="24" height="24" rx="3" fill="#3fdc5d"/>
+  <rect x="6" y="6" width="20" height="20" rx="1.5" fill="#0a0c0e"/>
+  <path fill="#3cc8e6" d="M8 16h4v8H8zM14 8h4v16h-4zM20 12h4v12h-4z"/>
+</svg>
