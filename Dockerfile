@@ -11,8 +11,9 @@ WORKDIR /app
 COPY gpuwatch.py dashboard.html /app/
 COPY scripts/gpuwatch-account.sh /app/scripts/gpuwatch-account.sh
 COPY signed/ /app/signed/
+COPY icons/ /app/icons/
 COPY docker/entrypoint.sh /entrypoint.sh
-RUN chmod 0644 /app/gpuwatch.py /app/dashboard.html /app/scripts/gpuwatch-account.sh /app/signed/* && chmod 0755 /app/signed && chmod 0755 /entrypoint.sh
+RUN chmod 0644 /app/gpuwatch.py /app/dashboard.html /app/scripts/gpuwatch-account.sh /app/signed/* /app/icons/* && chmod 0755 /app/signed /app/icons && chmod 0755 /entrypoint.sh
 
 ENV GPUWATCH_DATA=/data \
     HOME=/data \

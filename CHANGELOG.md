@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.11.1
+
+The collector is unchanged: locked machines need no update.
+
+### Added
+- **An icon for the browser tab**: a GPU chip with load bars, on the dashboard and the sign-in page, and for a bookmark on a phone's home screen.
+
 ## 2.11.0
 
 The collector changed: locked machines show `Collector needs updating` until you update them. They keep working in between. Only Macs gain something from it.
