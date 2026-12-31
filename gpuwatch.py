@@ -3516,7 +3516,8 @@ class Handler(BaseHTTPRequestHandler):
         return cls._script_hash
 
     # the tab icon, for the sign-in page too: the only files served without a session, by exact name
-    ICONS = {"/favicon.svg": "image/svg+xml", "/favicon.ico": "image/x-icon", "/apple-touch-icon.png": "image/png"}
+    ICONS = {"/favicon.svg": ("favicon.svg", "image/svg+xml"), "/favicon.ico": ("favicon.ico", "image/x-icon"),
+             "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png")}
 
     def _send(self, code, body, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -3526,7 +3527,7 @@ class Handler(BaseHTTPRequestHandler):
             data = gzip.compress(data, 5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "public, max-age=86400" if code == 200 and ctype in self.ICONS.values() else "no-store")
+        self.send_header("Cache-Control", "public, max-age=86400" if code == 200 and ctype in [t for _, t in self.ICONS.values()] else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
@@ -3603,9 +3604,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
         if path in self.ICONS:
+            name, ctype = self.ICONS[path]      # the file's name comes from the table, never from the request
             try:
-                with open(os.path.join(HERE, "icons", path[1:]), "rb") as f:
-                    self._send(200, f.read(), self.ICONS[path])
+                with open(os.path.join(HERE, "icons", name), "rb") as f:
+                    self._send(200, f.read(), ctype)
             except OSError:
                 self._send(404, {"error": "not found"})
             return
