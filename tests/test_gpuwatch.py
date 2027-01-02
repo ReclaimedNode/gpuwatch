@@ -394,12 +394,93 @@ class CpuStats(unittest.TestCase):
                           "clock_max": 5700, "temp": 48.5})
         self.assertTrue(cpu["model"].startswith("AMD Ryzen"))
 
+    def psi(self, some10, some60, full10):
+        self.put("proc/pressure/memory", "some avg10=%s avg60=%s avg300=0.00 total=1\nfull avg10=%s avg60=0.00 avg300=0.00 total=1\n" % (some10, some60, full10))
+
+    def ram(self, available, total=247, key="MemAvailable"):
+        self.put("proc/meminfo", "MemTotal: %d kB\n%s: %d kB\nSwapTotal: 41943040 kB\nSwapFree: 0 kB\n" % (total << 20, key, available * (1 << 20)))
+
+    def test_memory_level(self):
+        h = gw.LinuxHost(self.proc, self.sys)
+        for what, available, psi, want in (
+                ("waiting, but 145 GB available", 145, (80, 40, 65), "warning"),
+                ("waiting and nearly out", 13, (80, 40, 65), "critical"),
+                ("nearly out, the minute's average still low", 13, (80, 3, 65), "critical"),
+                ("calm, but next to nothing left", 5, (0, 0, 0), "critical"),
+                ("calm with little left", 13, (0, 0, 0), "normal"),
+                ("a burst of a few seconds", 145, (80, 6, 65), "normal"),
+                ("the minute after a stall", 145, (2, 30, 0.4), "normal"),
+                ("a lasting slowdown", 145, (25, 25, 4), "warning")):
+            self.ram(available)
+            self.psi(*psi)
+            got = h.pressure()
+            self.assertEqual((got["mem_pressure"], got["mem_available"], got["mem_stall"]), (want, available * gw.GiB, psi[0]), what)
+
+    def test_memory_level_with_parts_missing(self):
+        h = gw.LinuxHost(self.proc, self.sys)
+        for available, want in ((145, "normal"), (5, "critical")):          # no PSI: RAM alone decides
+            self.ram(available)
+            self.assertEqual((h.pressure()["mem_pressure"], h.pressure()["mem_stall"]), (want, None))
+        self.psi(80, 40, 65)
+        self.ram(145, key="MemFree")                                         # no MemAvailable: worked out from what is free
+        self.assertEqual((h.pressure()["mem_available"], h.mem()), (145 * gw.GiB, (102 * gw.GiB, 247 * gw.GiB)))
+        self.put("proc/meminfo", "MemTotal: 1000 kB\n")                      # nothing about free RAM: never critical
+        self.assertEqual((h.pressure()["mem_pressure"], h.pressure()["mem_available"], h.mem()), ("warning", None, (None, 1000 * 1024)))
+        self.put("proc/pressure/memory", "some avg10=80.00 total=1\n")       # no minute's average
+        self.assertEqual(h.pressure()["mem_pressure"], "warning")
+        for rel in ("proc/meminfo", "proc/pressure/memory"):
+            self.put(rel, "junk\n")
+        self.assertEqual(h.pressure(), gw.NO_PRESSURE)
+        os.remove(os.path.join(self.proc, "meminfo"))
+        self.assertEqual((h.pressure(), h.mem()), (gw.NO_PRESSURE, (None, None)))
+
+    def test_zfs_cache_counts_as_available(self):
+        self.ram(5)
+        h = gw.LinuxHost(self.proc, self.sys)
+        self.assertEqual(h.pressure()["mem_pressure"], "critical")
+        self.put("proc/spl/kstat/zfs/arcstats", "13 1 0x01 147 39984 1 2\nname type data\nhits 4 9\nc_min 4 %d\nc_max 4 1\nsize 4 %d\ncompressed_size 4 7\n"
+                 % (8 * gw.GiB, 108 * gw.GiB))
+        self.assertEqual((h.pressure()["mem_pressure"], h.pressure()["mem_available"]), ("normal", 105 * gw.GiB))
+        self.assertEqual(h.mem()[0], 242 * gw.GiB)                           # the RAM figure on the card stays as it was
+
+    def test_swap_traffic(self):
+        h = gw.LinuxHost(self.proc, self.sys)
+        h.page = 16384
+        vm = lambda i, o: self.put("proc/vmstat", "nr_free_pages 5\npswpin %d\npswpout %d\npswpin_zero 9\n" % (i, o))
+        self.assertEqual(h.swap_traffic(0), (None, None))                    # no vmstat
+        vm(1000, 2000)
+        self.assertEqual(h.swap_traffic(10), (None, None))                   # the first poll has nothing to compare with
+        vm(1000 + 625, 2000 + 62500)
+        self.assertEqual(h.swap_traffic(12), (5.1, 512.0))                   # pages of 16 KB over 2 seconds
+        self.assertEqual(h.swap_traffic(14), (0.0, 0.0))
+        self.assertEqual(h.swap_traffic(14), (None, None))                   # no time has passed
+        vm(3, 4)
+        self.assertEqual(h.swap_traffic(16), (None, None))                   # counters started again
+        vm(3, 4 + 125)
+        self.assertEqual(h.swap_traffic(17), (0.0, 2.0))
+        os.remove(os.path.join(self.proc, "vmstat"))
+        self.assertEqual((h.swap_traffic(18), h.prev_swap), ((None, None), None))
+
+    def test_memory_from_older_collectors(self):
+        def level(kind="nvidia", used=102, total=247, pressure="critical", **more):
+            snap = {"kind": kind, "host": dict({"mem_used": used, "mem_total": total, "mem_pressure": pressure}, **more)}
+            gw.memory_from_older(snap)
+            return snap["host"]["mem_pressure"], snap["host"].get("mem_available")
+        self.assertEqual(level(), ("warning", 145))
+        self.assertEqual(level(used=234), ("critical", 13))
+        self.assertEqual(level(used=247), ("critical", None))                # it had no MemAvailable to go by
+        self.assertEqual(level(pressure="normal"), ("normal", 145))
+        self.assertEqual(level(kind="apple"), ("critical", None))            # a Mac's level is the system's own
+        self.assertEqual(level(mem_available=None), ("critical", None))      # a current collector has decided for itself
+        for junk in ({}, {"host": "x"}, {"host": {"mem_used": "1", "mem_total": []}}):
+            gw.memory_from_older(junk)
+
     def test_memory_pressure(self):
         h = gw.LinuxHost(self.proc, self.sys)
-        self.assertEqual(h.pressure(), gw.NO_PRESSURE)                      # an old kernel that reports neither
+        self.assertEqual(h.pressure(), dict(gw.NO_PRESSURE, mem_available=250 * 1024, mem_pressure="normal"))     # an old kernel: no swap, PSI or vmstat
         self.put("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapCached: 5 kB\nSwapTotal: 400 kB\nSwapFree: 100 kB\n")
-        for some, full, want in (("0.00", "0.00", "normal"), ("12.50", "3.00", "warning"), ("40.00", "22.00", "critical")):
-            self.put("proc/pressure/memory", "some avg10=%s avg60=0.00 avg300=0.00 total=1\nfull avg10=%s avg60=0.00 avg300=0.00 total=1\n" % (some, full))
+        for some, full, want in (("0.00", "0.00", "normal"), ("12.50", "3.00", "warning"), ("40.00", "22.00", "warning")):
+            self.psi(some, some, full)
             host, _ = h.sample()
             self.assertEqual((host["swap_used"], host["swap_total"], host["mem_pressure"], host["mem_stall"]),
                              (300 * 1024, 400 * 1024, want, float(some)))
@@ -408,6 +489,7 @@ class CpuStats(unittest.TestCase):
         self.assertEqual((got["swap_used"], got["swap_total"], got["mem_pressure"]), (int(1024.5 * gw.MiB), 2048 * gw.MiB, "critical"))
         self.assertEqual(gw.parse_mac_memory(mac.replace(".", ",").replace("vm,", "vm.") % 1)["swap_total"], 2048 * gw.MiB)
         self.assertEqual(gw.parse_mac_memory(""), gw.NO_PRESSURE)
+        self.assertEqual([gw.parse_mac_memory(mac % n)["mem_pressure"] for n in (1, 2, 4, 9)], ["normal", "warning", "critical", None])
 
         snap = gw.Demo("nas").collect()
         snap.update(hostname="nas", ts=time.time())
@@ -417,6 +499,13 @@ class CpuStats(unittest.TestCase):
         self.assertIn("gpuwatch_host_swap_used_bytes{", text)
         one = gw.summary_one("10.0.0.10", snap, None)
         self.assertEqual((one["swap_used_gb"], one["mem_pressure"]), (1.0, "critical"))
+        self.assertEqual((one["ram_available_gb"], one["swap_in_mb_per_s"]), (None, None))
+        snap["host"].update(mem_available=13 * gw.GiB, mem_stall=65.04, swap_in=12.0, swap_out=300.5)
+        one = gw.summary_one("10.0.0.10", snap, None)
+        self.assertEqual([one[k] for k in ("ram_available_gb", "mem_stall_percent", "swap_in_mb_per_s", "swap_out_mb_per_s")], [13.0, 65.0, 12.0, 300.5])
+        text = gw.prometheus([("10.0.0.10", snap, None)]).decode()
+        for line in ("host_memory_available_bytes", "host_swap_in_megabytes_per_second", "host_swap_out_megabytes_per_second"):
+            self.assertIn("gpuwatch_%s{" % line, text)
         snap["host"].update(mem_pressure=["junk"], swap_used="junk")
         one = gw.summary_one("10.0.0.10", snap, None)
         self.assertEqual((one["swap_used_gb"], one["mem_pressure"]), (None, None))
@@ -1177,6 +1266,42 @@ class NtfyAlerts(unittest.TestCase):
         # a machine that goes down short of memory still gets its all-clear afterwards
         self.assertEqual([t for _, t in self.play(self.alerts(), [(300, crit), (300, None), (300, ok)])],
                          ["rig is almost out of memory", "rig is offline", "rig is back online", "rig has enough memory again"])
+
+    @staticmethod
+    def linux(pressure, available, stall=65.0, **more):
+        host = dict({"mem_pressure": pressure, "mem_available": available * gw.GiB, "mem_total": 247 * gw.GiB, "mem_stall": stall,
+                     "swap_used": 40 * gw.GiB, "swap_in": 12.0, "swap_out": 300.0}, **more)
+        return {"hostname": "thebeast", "host": host, "gpus": []}
+
+    def test_memory_wording(self):
+        def said(*steps):
+            a, out = self.alerts(), []
+            for t, snap in enumerate(s for secs, s in steps for _ in range(secs // 5)):
+                out += [e[1:3] for e in a.check([("m", snap, None)], t * 5)]
+            return out
+        ok = self.linux("normal", 150, 0.0, swap_in=0.0, swap_out=0.0)
+        slow, short, crit = self.linux("warning", 145), self.linux("warning", 20), self.linux("critical", 13)
+        fine = "150 GB of 247 GB RAM available. Time spent waiting: 0% of the last 10 s. Swap: 40.0 GB in use, 0 MB/s in, 0 MB/s out."
+        tail = " Time spent waiting: 65% of the last 10 s. Swap: 40.0 GB in use, 12 MB/s in, 300 MB/s out."
+        self.assertEqual(said((60, ok), (100, slow), (60, ok)), [])          # a stall of under two minutes rings no phone
+        self.assertEqual(said((60, ok), (300, slow), (120, ok)), [
+            ("thebeast is slowed down by memory", "Programs are waiting on memory, 145 GB of 247 GB still available." + tail),
+            ("thebeast is no longer slowed down by memory", fine)])
+        self.assertEqual(said((60, ok), (300, short), (120, ok)), [
+            ("thebeast is short of memory", "Programs are waiting on memory, 20.0 GB of 247 GB still available." + tail),
+            ("thebeast has enough memory again", fine)])
+        self.assertEqual(said((60, ok), (30, crit), (120, ok)), [
+            ("thebeast is almost out of memory", "13.0 GB of 247 GB RAM available." + tail + " The system may stop programs."),
+            ("thebeast has enough memory again", fine)])
+        # from slow to nearly out: a second alert, and the all-clear is the serious one's
+        self.assertEqual([t for t, _ in said((300, slow), (60, crit), (60, slow), (120, ok))],
+                         ["thebeast is slowed down by memory", "thebeast is almost out of memory", "thebeast has enough memory again"])
+        # parts missing: what is known is said, and nothing breaks
+        bare = self.linux("warning", 145, None, swap_used=None, swap_in=None, swap_out=None)
+        self.assertEqual(said((300, bare))[0][1], "Programs are waiting on memory, 145 GB of 247 GB still available.")
+        # a Mac says what it always did
+        self.assertEqual(said((60, self.snap("critical", swap=3 * gw.GiB))),
+                         [("rig is almost out of memory", "Memory pressure is critical, 3.0 GB of swap in use. The system may stop programs.")])
 
     def test_temperature(self):
         steps = [(60, self.snap()), (90, self.snap(temp=88)), (120, self.snap(temp=83)), (90, self.snap(temp=70))]

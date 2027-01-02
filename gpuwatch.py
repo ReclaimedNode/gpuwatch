@@ -13,7 +13,7 @@ This one file is both halves:
       Apple Silicon (macOS): ioreg (utilization + GPU memory in use), sysctl (wired limit),
                              top (processes, CPU, RAM), the SMC (chip temperatures),
                              powermetrics (clock/power, root only)
-      Memory pressure:       /proc/meminfo and /proc/pressure/memory on Linux; sysctl on macOS
+      Memory pressure:       /proc/meminfo, /proc/pressure/memory and /proc/vmstat on Linux; sysctl on macOS
       CPU (any machine):     /proc/stat, /proc/cpuinfo, /sys cpufreq and hwmon on Linux; top and sysctl on macOS
 
 Hub endpoints (all need a sign-in; /metrics and /api/summary also take the API token)
@@ -63,10 +63,10 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.11.1"
+VERSION = "2.12.0"
 # Raise this whenever the collector's side of this file changes (what runs on a machine). A locked machine keeps
 # its own copy, and the dashboard only asks for it to be updated when this number differs, not at every release.
-COLLECTOR_REV = 4
+COLLECTOR_REV = 5
 # Public half of the key that releases of the collector are signed with ("ssh-ed25519 AAAA..."). Empty: no signed
 # updates. A machine does not go by this line: it trusts the key in its own ~/.gpuwatch/update-key and nothing else.
 RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ5BB+qMNHWrwSxWBr53iXOTugxFxEUDUeM6m6pUK+I"
@@ -384,12 +384,32 @@ def find_cpu_temp_files(sysfs="/sys"):
 
 
 def parse_psi(text):
-    """`/proc/pressure/memory` -> (some avg10, full avg10): % of the last 10 s that some / all tasks waited for memory."""
-    out = []
-    for kind in ("some", "full"):
-        m = re.search(r"^%s avg10=([\d.]+)" % kind, text, re.M)
-        out.append(num(m.group(1)) if m else None)
-    return tuple(out)
+    """`/proc/pressure/memory` -> {"some10", "some60", "full10"}: % of the last 10 / 60 s that some / all tasks
+    waited for memory. None for what the kernel doesn't say."""
+    def avg(kind, secs):
+        m = re.search(r"^%s\b.*?\bavg%d=([\d.]+)" % (kind, secs), text, re.M)
+        return num(m.group(1)) if m else None
+    return {"some10": avg("some", 10), "some60": avg("some", 60), "full10": avg("full", 10)}
+
+
+# When a Linux machine counts as short of memory. Waiting for memory alone only says that programs are slowed
+# down: a machine can do that with half its RAM available, while it swaps.
+MEM_STALL = 10.0        # % of the time spent waiting for memory from which it counts
+MEM_LOW = 0.10          # less than this share of the RAM available, and programs waiting: critical
+MEM_VERY_LOW = 0.04     # less than this share available: critical, whether or not programs wait
+
+
+def memory_level(psi, available, total):
+    """normal / warning / critical for a Linux machine, or None if it reports nothing to go by.
+    Without a figure for available RAM it is never critical, as nothing shows that the RAM is running out."""
+    share = available / total if available is not None and total else None
+    if share is not None and (share < MEM_VERY_LOW or (share < MEM_LOW and (psi["full10"] or 0) >= MEM_STALL)):
+        return "critical"
+    if psi["some10"] is None:
+        return None if share is None else "normal"
+    # the minute's average as well, so that a burst of a few seconds doesn't count
+    slow = psi["some10"] >= MEM_STALL and (psi["some60"] is None or psi["some60"] >= MEM_STALL)
+    return "warning" if slow else "normal"
 
 
 def parse_mac_memory(text):
@@ -403,8 +423,10 @@ def parse_mac_memory(text):
     return out
 
 
-# mem_pressure: normal / warning / critical, or None where the machine doesn't say
-NO_PRESSURE = {"swap_used": None, "swap_total": None, "mem_pressure": None, "mem_stall": None}
+# mem_pressure: normal / warning / critical, or None where the machine doesn't say. Linux only: mem_available (bytes),
+# mem_stall (% of the last 10 s in which some task waited for memory), swap_in and swap_out (MB/s right now)
+NO_PRESSURE = {"swap_used": None, "swap_total": None, "mem_pressure": None, "mem_stall": None,
+               "mem_available": None, "swap_in": None, "swap_out": None}
 
 
 def load_avg():
@@ -419,7 +441,9 @@ class LinuxHost:
         self.proc, self.sysfs = proc, sysfs
         self.prev_cpu = {}
         self.prev_proc = {}
+        self.prev_swap = None       # (time, pages swapped in, pages swapped out) at the last sample
         self.clk = os.sysconf("SC_CLK_TCK")
+        self.page = os.sysconf("SC_PAGE_SIZE")      # not 4 KB everywhere: some ARM kernels use 16 or 64
         self.model, self.cores = parse_cpuinfo(_read(os.path.join(proc, "cpuinfo")))
         self.temp_files = find_cpu_temp_files(sysfs)
         self.max_clock = None
@@ -463,29 +487,51 @@ class LinuxHost:
         vals = [v / 1000.0 for v in (num(_read(f)) for f in self.temp_files) if v is not None and v > 0]
         return round(max(vals), 1) if vals else None
 
-    def mem(self):
-        info = {}
-        try:
-            with open(os.path.join(self.proc, "meminfo")) as f:
-                for line in f:
-                    k, v = line.split(":", 1)
-                    info[k] = int(v.split()[0]) * 1024
-        except Exception:
-            return None, None
-        total = info.get("MemTotal", 0)
-        return total - info.get("MemAvailable", 0), total
+    def meminfo(self):
+        """/proc/meminfo in bytes. MemAvailable is estimated where an old kernel or a container leaves it out."""
+        info = {k: int(v) * 1024 for k, v in
+                re.findall(r"^(\w+):\s+(\d+)", _read(os.path.join(self.proc, "meminfo")), re.M)}
+        if "MemAvailable" not in info and "MemFree" in info:
+            info["MemAvailable"] = max(0, info["MemFree"] + info.get("Buffers", 0) + info.get("Cached", 0) - info.get("Shmem", 0))
+        return info
 
-    def pressure(self):
-        """Swap and how much work is waiting for memory: the kernel's own count (PSI), readable by any user."""
+    def mem(self, info=None):
+        info = info or self.meminfo()
+        total, available = info.get("MemTotal"), info.get("MemAvailable")
+        return (None if total is None or available is None else max(0, total - available)), total
+
+    def zfs_cache(self):
+        """Bytes of ZFS's read cache (ARC) that it gives back when programs need them. Linux doesn't count them
+        as available, so a healthy ZFS server would look as if it had next to no memory left."""
+        arc = dict(re.findall(r"^(size|c_min)\s+\d+\s+(\d+)", _read(os.path.join(self.proc, "spl/kstat/zfs/arcstats")), re.M))
+        return max(0, int(arc["size"]) - int(arc["c_min"])) if len(arc) == 2 else 0
+
+    def swap_traffic(self, now=None):
+        """(in, out) in MB/s since the last call. None on the first call, after a counter reset, or without vmstat."""
+        now = time.monotonic() if now is None else now
+        got = dict(re.findall(r"^(pswpin|pswpout) (\d+)", _read(os.path.join(self.proc, "vmstat")), re.M))
+        prev, self.prev_swap = self.prev_swap, (now, int(got["pswpin"]), int(got["pswpout"])) if len(got) == 2 else None
+        if not prev or not self.prev_swap or now <= prev[0]:
+            return None, None
+        pages = [self.prev_swap[i] - prev[i] for i in (1, 2)]
+        if min(pages) < 0:
+            return None, None
+        return tuple(round(n * self.page / 1e6 / (now - prev[0]), 1) for n in pages)
+
+    def pressure(self, info=None):
+        """Swap, available RAM and how much work is waiting for memory (PSI, the kernel's own count). Any user may read these."""
         out = dict(NO_PRESSURE)
-        info = dict(re.findall(r"^(Swap\w+):\s+(\d+)", _read(os.path.join(self.proc, "meminfo")), re.M))
+        info = info or self.meminfo()
         if "SwapTotal" in info and "SwapFree" in info:
-            out["swap_total"] = int(info["SwapTotal"]) * 1024
-            out["swap_used"] = max(0, int(info["SwapTotal"]) - int(info["SwapFree"])) * 1024
-        some, full = parse_psi(_read(os.path.join(self.proc, "pressure/memory")))
-        if some is not None:
-            out["mem_stall"] = some
-            out["mem_pressure"] = "critical" if (full or 0) >= 10 else "warning" if some >= 10 else "normal"
+            out["swap_total"] = info["SwapTotal"]
+            out["swap_used"] = max(0, info["SwapTotal"] - info["SwapFree"])
+        out["swap_in"], out["swap_out"] = self.swap_traffic()
+        total = info.get("MemTotal")
+        if total and "MemAvailable" in info:
+            out["mem_available"] = min(total, info["MemAvailable"] + self.zfs_cache())
+        psi = parse_psi(_read(os.path.join(self.proc, "pressure/memory")))
+        out["mem_stall"] = psi["some10"]
+        out["mem_pressure"] = memory_level(psi, out["mem_available"], total)
         return out
 
     def proc_info(self, pid):
@@ -529,11 +575,12 @@ class LinuxHost:
     def sample(self):
         """(host, cpu): the host block every snapshot has had, and the CPU details next to it."""
         util, per = self.cpu_usage()
-        used, total = self.mem()
+        info = self.meminfo()
+        used, total = self.mem(info)
         cpu = {"model": self.model, "cores": self.cores, "threads": len(per) or os.cpu_count(),
                "util": None if util is None else round(util, 1), "per_core": per,
                "clock": self.clock(), "clock_max": self.max_clock, "temp": self.temp(), "load": load_avg()}
-        return dict(self.pressure(), cpu=cpu["util"], mem_used=used, mem_total=total), cpu
+        return dict(self.pressure(info), cpu=cpu["util"], mem_used=used, mem_total=total), cpu
 
 
 # ----------------------------------------------------------------------------- NVIDIA
@@ -997,6 +1044,8 @@ class Demo:
         tight = self.mode == "applemax" and math.sin(t / 15) > -0.3
         snap["host"].update(swap_total=(4 if tight else 2) * GiB, swap_used=int(3.1 * GiB) if tight else 0,
                             mem_pressure="warning" if tight else "normal", mem_stall=None if apple else 0.0)
+        if not apple:
+            snap["host"].update(mem_available=snap["host"]["mem_total"] - snap["host"]["mem_used"], swap_in=0.0, swap_out=0.0)
         return snap
 
     def _rig(self, t, seed):
@@ -2140,6 +2189,7 @@ class Remote:
     def _ingest(self, snap):
         """Take one snapshot from the machine: latest values, both histories and the energy counter."""
         now = time.time()
+        memory_from_older(snap)
         snap["ts"] = now
         if self.hub.hide_args:
             for pr in snap.get("procs") if isinstance(snap.get("procs"), list) else []:
@@ -2783,6 +2833,46 @@ class Mqtt:
 
 # ----------------------------------------------------------------------------- alerts (ntfy)
 
+def memory_from_older(snap):
+    """Collectors before revision 5 call a Linux machine critical whenever programs wait for memory, also with plenty
+    of RAM available. Work out what is available from what they do send, and make that a warning, as newer ones do."""
+    ho = snap.get("host")
+    if not isinstance(ho, dict) or "mem_available" in ho or snap.get("kind") == "apple":
+        return
+    used, total = fnum(ho.get("mem_used")), fnum(ho.get("mem_total"))
+    if used is None or not total or used >= total:      # all in use: the machine had no figure for it
+        return
+    ho["mem_available"] = max(0, total - used)
+    if ho.get("mem_pressure") == "critical" and ho["mem_available"] >= MEM_LOW * total:
+        ho["mem_pressure"] = "warning"
+
+
+def only_slow(ho):
+    """True if a machine has RAM to spare, so that memory pressure means programs wait, not that memory runs out."""
+    available, total = fnum(ho.get("mem_available")), fnum(ho.get("mem_total"))
+    return available is not None and bool(total) and available >= MEM_LOW * total
+
+
+def memory_detail(ho):
+    """The text of a memory alert: what is available, how much programs wait, and what swap is doing."""
+    available, stall, swap = (fnum(ho.get(k)) for k in ("mem_available", "mem_stall", "swap_used"))
+    came, went = fnum(ho.get("swap_in")), fnum(ho.get("swap_out"))
+    level, out = ho.get("mem_pressure"), []
+    if available is None:                       # macOS: the level is the system's own, and all there is to say
+        return "Memory pressure is %s%s." % (level, ", %.1f GB of swap in use" % (swap / GiB) if swap else "")
+    total = fnum(ho.get("mem_total"))
+    left = ("%.0f GB" if available >= 100 * GiB else "%.1f GB") % (available / GiB)
+    if total:
+        left += " of %.0f GB" % (total / GiB)
+    out.append(("Programs are waiting on memory, %s still available." if level == "warning" else "%s RAM available.") % left)
+    if stall is not None:
+        out.append("Time spent waiting: %.0f%% of the last 10 s." % stall)
+    if swap or came or went:
+        out.append("Swap: %.1f GB in use%s." % ((swap or 0) / GiB, "" if came is None or went is None else
+                                                ", %.0f MB/s in, %.0f MB/s out" % (came, went)))
+    return " ".join(out)
+
+
 class Alerts:
     """Sends a push notification through ntfy when a machine needs attention, and another when it is over.
 
@@ -2794,7 +2884,7 @@ class Alerts:
     EVERY = 5                       # seconds between passes
     CLEAR = 60                      # a problem is over after this long without it
     CRITICAL = 10                   # critical memory pressure: the system is about to stop programs
-    WARNING = 120                   # memory pressure at warning level
+    WARNING = 120                   # memory pressure at warning level, which itself needs a bad minute (see memory_level)
     HOT = 60                        # GPU at or over the temperature limit
     LOST = 60                       # a GPU missing from the machine's report
     FAN = 60                        # a fan standing still on a hot card
@@ -2910,8 +3000,7 @@ class Alerts:
             ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
             level = PRESSURE_LEVELS.get(str(ho.get("mem_pressure")))
             if level is not None:
-                swap = fnum(ho.get("swap_used"))
-                detail = "Memory pressure is %s%s." % (ho["mem_pressure"], ", %.1f GB of swap in use" % (swap / GiB) if swap else "")
+                detail = memory_detail(ho)
                 crit = self._changed((target, "critical"), level == 2, level == 0, now, self.CRITICAL, self.CLEAR)
                 if crit == "on":              # the warning stage is covered by this message
                     self.state.setdefault((target, "warning"), {"on": True, "bad": None, "good": None})["on"] = True
@@ -2919,9 +3008,12 @@ class Alerts:
                 if crit == "on":
                     out.append((True, "%s is almost out of memory" % name, detail + " The system may stop programs.", "rotating_light"))
                 elif warn == "on":
-                    out.append((True, "%s is short of memory" % name, detail, "warning"))
+                    self.state[(target, "warning")]["slow"] = slow = only_slow(ho)
+                    out.append((True, "%s is %s" % (name, "slowed down by memory" if slow else "short of memory"), detail, "warning"))
                 elif "off" in (crit, warn):
-                    out.append((False, "%s has enough memory again" % name, detail, "white_check_mark"))
+                    slow = self.state[(target, "warning")].pop("slow", False) and crit != "off"
+                    out.append((False, "%s %s" % (name, "is no longer slowed down by memory" if slow else "has enough memory again"),
+                                detail, "white_check_mark"))
             temps = [(fnum(g.get("temp")), g.get("index")) for g in _dicts(snap.get("gpus")) if fnum(g.get("temp")) is not None]
             hot = self.hot_mac if snap.get("kind") == "apple" else self.hot
             if temps and hot > 0:
@@ -3367,6 +3459,9 @@ def prometheus(snaps):
         add("host_memory_pressure_level", "Memory pressure: 0 normal, 1 warning, 2 critical", _lbl(**M),
             PRESSURE_LEVELS.get(str(ho.get("mem_pressure"))))
         add("host_memory_stall_percent", "Share of the last 10 s in which some task waited for memory (Linux)", _lbl(**M), ho.get("mem_stall"))
+        add("host_memory_available_bytes", "RAM that programs can still get (Linux)", _lbl(**M), ho.get("mem_available"))
+        add("host_swap_in_megabytes_per_second", "Read back from swap right now (Linux)", _lbl(**M), ho.get("swap_in"))
+        add("host_swap_out_megabytes_per_second", "Written to swap right now (Linux)", _lbl(**M), ho.get("swap_out"))
         cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
         add("host_cpu_temperature_celsius", "CPU package temperature (Linux)", _lbl(**M), cp.get("temp"))
         add("host_cpu_clock_mhz", "Average CPU clock across cores (Linux)", _lbl(**M), cp.get("clock"))
@@ -3436,6 +3531,7 @@ def summary_one(target, snap, err):
     ssum = lambda key: sum(fnum(x.get(key)) or 0 for x in svcs)
     ho = snap.get("host") if isinstance(snap.get("host"), dict) else {}
     hm, hmt, swap = fnum(ho.get("mem_used")), fnum(ho.get("mem_total")), fnum(ho.get("swap_used"))
+    avail = fnum(ho.get("mem_available"))
     cp = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
     load = cp.get("load") if isinstance(cp.get("load"), list) and cp.get("load") else [None]
     rnd = lambda v, n=0: (round(v, n) if n else round(v)) if v is not None else None
@@ -3454,6 +3550,8 @@ def summary_one(target, snap, err):
         "ram_percent": round(100.0 * hm / hmt) if hm is not None and hmt else None,
         "swap_used_gb": round(swap / GiB, 1) if swap is not None else None,
         "mem_pressure": ho.get("mem_pressure") if str(ho.get("mem_pressure")) in PRESSURE_LEVELS else None,
+        "ram_available_gb": round(avail / GiB, 1) if avail is not None else None, "mem_stall_percent": rnd(fnum(ho.get("mem_stall")), 1),
+        "swap_in_mb_per_s": rnd(fnum(ho.get("swap_in")), 1), "swap_out_mb_per_s": rnd(fnum(ho.get("swap_out")), 1),
         "cpu_temp_c": rnd(fnum(cp.get("temp"))), "cpu_clock_mhz": rnd(fnum(cp.get("clock"))),
         "load_1m": rnd(fnum(load[0]), 2),
         "service": first.get("name"), "model": (models or [None])[0],
