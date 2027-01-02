@@ -27,7 +27,7 @@ Click ⧉ on any machine to open it in a floating window. Windows can be moved, 
 - **Table view for many machines:** one row per machine (GPUs reporting, load, memory, hottest card, fans, power, and what needs attention), sortable, with a "problems only" filter. It is the default above 20 machines; a row opens the machine's detail window. See [Large fleets](#large-fleets).
 - **Fleet overview:** one card per machine with GPU usage (a segment per GPU), GPU memory used/free, power, temperature (one reading per GPU), a CPU usage bar with RAM and CPU temperature, and status. Click a card's arrow for the full nvtop-style view: per-GPU lines, PCIe RX/TX, the CPU with a bar per core, graphs and a process table.
 - **CPU:** model and core count, total and per-core usage, clock, package temperature and load average, with its own graph (15 minutes sample by sample, 1 to 24 hours from the hub's history). Nothing extra to install or allow: Linux reads `/proc` and `/sys` as the normal SSH user; macOS shows usage, P/E cores and load (clock and temperature there would need root, so they are left out). CPU power is not measured.
-- **Memory pressure and swap:** a chip on the card warns when a machine runs short of memory, before the system starts stopping programs. macOS reports the level itself, Linux the share of time spent waiting for memory. No root needed.
+- **Memory pressure and swap:** a chip on the card warns when a machine runs short of memory, before the system starts stopping programs. macOS reports the level itself; on Linux it comes from the available RAM and the share of time programs spend waiting for memory, and the swap traffic in MB/s is shown next to it. See [Memory pressure on Linux](#memory-pressure-on-linux). No root needed.
 - **Graphs from 1 minute to 24 hours:** the last 15 minutes sample by sample; 1, 6 and 24 hours from one-minute averages (utilization, memory, temperature, GPU power and tok/s) that the hub keeps on disk, so they survive a restart or update.
 - **Energy and efficiency:** the hub counts the GPU energy each machine uses (kWh) and shows tok/s per watt next to the throughput.
 - **NVIDIA** via `nvidia-smi`: utilization, VRAM, clocks, temperature, fan, power, PCIe, video encoder/decoder load, and per-process VRAM.
@@ -176,12 +176,24 @@ Sign-in tries are limited (5 per address, then one every 3 seconds), see [SECURI
 |---|---|---|
 | Offline | no data for 2 minutes | back for 30 seconds |
 | Almost out of memory | memory pressure `critical` for 10 seconds | `normal` for a minute |
-| Short of memory | memory pressure `warning` for 2 minutes | `normal` for a minute |
+| Short of memory, or slowed down by memory (Linux, with RAM to spare) | memory pressure `warning` for 2 minutes | `normal` for a minute |
 | GPU too hot | 85°C or more for a minute | 80°C or less for a minute |
 | Stopped mining | a machine that was mining has no hashrate, or its miner is gone, for 5 minutes | hashrate for a minute |
 | Many rejected shares | 10% or more of the last half hour's shares (at least 20) | under 5% for a minute |
 
 Messages contain the machine's name and the reading, nothing else. gpuwatch can't report its own failure: let something on another machine (Uptime Kuma, for example) watch `http://<host>:9180/healthz`.
+
+### Memory pressure on Linux
+
+Programs waiting for memory and memory running out are two things. A machine that swaps can keep its programs waiting with half its RAM available: it is slow, but nothing is about to be stopped.
+
+| Level | When |
+|---|---|
+| `critical` | less than 10% of the RAM is available **and** all programs together waited for memory 10% or more of the last 10 seconds; or less than 4% is available, waiting or not |
+| `warning` | some program waited 10% or more of both the last 10 seconds and the last minute. With 10% or more of the RAM available the alert calls it a slowdown, otherwise short of memory |
+| `normal` | anything else, including a stall of a few seconds |
+
+Available RAM is the kernel's `MemAvailable`, plus the part of ZFS's read cache that ZFS gives back on demand. The waiting times are `/proc/pressure/memory` (kernel 4.20 or newer); without them, only the 4% rule applies. The limits are `MEM_LOW`, `MEM_VERY_LOW` and `MEM_STALL` in `gpuwatch.py`. A machine whose RAM fills up within seconds can lose a program before the alert goes out, because `critical` has to last 10 seconds.
 
 ## Large fleets
 
@@ -266,7 +278,7 @@ Metrics (all prefixed `gpuwatch_`):
 
 | | |
 |---|---|
-| Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `host_swap_used_bytes`/`_total_bytes`, `host_memory_pressure_level` (0 normal, 1 warning, 2 critical), `host_memory_stall_percent` (Linux), `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
+| Machine | `up`, `sample_age_seconds`, `host_cpu_percent`, `host_memory_used_bytes`/`_total_bytes`, `host_swap_used_bytes`/`_total_bytes`, `host_memory_pressure_level` (0 normal, 1 warning, 2 critical), `host_memory_stall_percent`, `host_memory_available_bytes`, `host_swap_in_megabytes_per_second`/`_out_` (Linux), `energy_watt_hours_total`, `tokens_per_joule` (tok/s per watt) |
 | CPU | `host_cpu_core_utilization_percent` (label: `core`), `host_cpu_temperature_celsius`, `host_cpu_clock_mhz`, `host_cpu_threads`, `host_load1`/`5`/`15` |
 | GPU | `gpu_utilization_percent`, `gpu_memory_used_bytes`/`_total_bytes`, `gpu_power_watts`, `gpu_power_limit_watts`, `gpu_temperature_celsius`, `gpu_fan_speed_percent`, `gpu_clock_graphics_mhz`, `gpu_clock_memory_mhz`, `gpu_encoder_utilization_percent`, `gpu_decoder_utilization_percent`, `gpu_pcie_rx_megabytes_per_second`/`_tx_` |
 | Process | `process_gpu_memory_bytes` (labels: `pid`, `user`, `command`, `gpu`) |
@@ -292,7 +304,7 @@ Energy and efficiency count GPU power only (what `nvidia-smi` or `powermetrics` 
             - { field: tps, label: tok/s }
 ```
 
-Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, `ram_percent`, `swap_used_gb`, `mem_pressure`, `running`, `queued`, `model`.
+Other fields: `gpu_util_max`, `mem_used_gb`, `mem_percent`, `power_w`, `energy_kwh`, `temp_max_c`, `tps_per_watt`, `cpu_percent`, `cpu_temp_c`, `cpu_clock_mhz`, `load_1m`, `ram_percent`, `swap_used_gb`, `swap_in_mb_per_s`, `swap_out_mb_per_s`, `ram_available_gb`, `mem_stall_percent`, `mem_pressure`, `running`, `queued`, `model`.
 
 `/api/summary` gives fleet totals; `/api/summary/<ip-or-hostname>` gives one machine.
 

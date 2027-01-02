@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.12.0
+
+The collector changed: locked machines show `Collector needs updating` until you update them. They keep working in between, and the hub already corrects the false `critical` of older collectors. Only Linux machines gain something from it.
+
+### Changed
+- **Memory pressure on Linux is `critical` only when RAM is really running out**: under 10% available while programs wait for memory, or under 4% available in any case. Until now, programs waiting was enough, so a machine that was swapping with more than half its RAM available was reported as almost out of memory. macOS levels are unchanged: they come from the system.
+- **A short stall no longer counts.** `warning` needs the last minute's average as well as the last 10 seconds'.
+- **Alerts say what is going on**: RAM available, time spent waiting, swap in use and swap traffic. With RAM to spare the alert is "slowed down by memory", and only `critical` says that the system may stop programs. The chip's tooltip and the "problems" column say the same.
+- On a ZFS server, the part of the read cache that ZFS gives back on demand counts as available. The RAM figure on the card is unchanged.
+
+### Added
+- **Live swap traffic** (MB/s in and out) and available RAM in the expanded card, in Prometheus (`host_swap_in_megabytes_per_second`, `host_swap_out_megabytes_per_second`, `host_memory_available_bytes`) and in `/api/summary` and MQTT (`swap_in_mb_per_s`, `swap_out_mb_per_s`, `ram_available_gb`, `mem_stall_percent`).
+
+### Fixed
+- A machine whose kernel or container doesn't report `MemAvailable` was shown with all its RAM in use.
+
 ## 2.11.1
 
 The collector is unchanged: locked machines need no update.

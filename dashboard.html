@@ -403,6 +403,7 @@
                energy_wh: numOr(j.energy_wh), energy_since: numOr(j.energy_since),
                host: {cpu: numOr(h.cpu), mem_used: numOr(h.mem_used), mem_total: numOr(h.mem_total),
                       swap_used: numOr(h.swap_used), swap_total: numOr(h.swap_total), stall: numOr(h.mem_stall),
+                      avail: numOr(h.mem_available), swap_in: numOr(h.swap_in), swap_out: numOr(h.swap_out),
                       pressure: ['normal', 'warning', 'critical'].includes(h.mem_pressure) ? h.mem_pressure : null}};
     const c = (j.cpu && typeof j.cpu === 'object') ? j.cpu : null;
     o.cpu = c && {model: strOr(c.model, 80), cores: intOr(c.cores, null), threads: intOr(c.threads, null),
@@ -727,6 +728,18 @@
   const memLabel = (j, own) => j.kind === 'apple' ? 'GPU MEM (wired)' : isUnified(j) ? 'UNIFIED MEM' : own || 'VRAM';
   // swap and memory pressure of a machine
   const swapTxt = ho => ho.swap_used == null ? 'N/A' : ho.swap_total ? `${gi1(ho.swap_used)} / ${gi1(ho.swap_total)}` : 'none';
+  const swapRate = ho => ho.swap_in == null || ho.swap_out == null ? '' : `${Math.round(ho.swap_in)} MB/s in, ${Math.round(ho.swap_out)} MB/s out`;
+  // RAM to spare (MEM_LOW in gpuwatch.py): programs are waiting for memory, but it is not running out
+  const onlySlow = ho => ho.avail != null && !!ho.mem_total && ho.avail >= 0.10 * ho.mem_total;
+  function memTip(ho){
+    const crit = ho.pressure === 'critical', out = [];
+    if (ho.avail == null) out.push(crit ? 'This machine is almost out of memory.' : 'This machine is running short of memory.');
+    else out.push((crit ? 'Almost out of memory, ' : 'Programs are waiting on memory, ') + gi1(ho.avail) + (ho.mem_total ? ' of ' + gi1(ho.mem_total) : '') + ' still available.');
+    if (ho.stall != null) out.push(`Time spent waiting: ${Math.round(ho.stall)}% of the last 10 s.`);
+    if (ho.swap_used || ho.swap_in || ho.swap_out) out.push(`Swap: ${gi1(ho.swap_used)} in use${swapRate(ho) ? ', ' + swapRate(ho) : ''}.`);
+    if (crit) out.push('The system may stop programs to free some.');
+    return out.join(' ');
+  }
   const pressCls = ho => ho.pressure === 'critical' ? 'r' : ho.pressure === 'warning' ? 'y' : 'g';
   function devLines(g, kind){
     const bw = v => v == null ? 'N/A' : v >= 1000 ? (v / 1000).toFixed(2) + ' GB/s' : Math.round(v) + ' MB/s';
@@ -781,7 +794,8 @@
     const out = [L1, L2, L3];
     if (ho.swap_used != null || ho.pressure) out.push(`<span class="c">SWAP</span> ${pad(swapTxt(ho), 18)} <span class="c">MEMORY PRESSURE</span> ` +
       (ho.pressure ? `<span class="${pressCls(ho)}">${ho.pressure}</span>` : 'N/A') +
-      (ho.stall ? ` <span class="d">${ho.stall.toFixed(1)}% of the last 10 s spent waiting for memory</span>` : ''));
+      (ho.stall ? ` <span class="d">${ho.stall.toFixed(1)}% of the last 10 s spent waiting for memory</span>` : '') +
+      (ho.avail != null || swapRate(ho) ? `\n<span class="c">RAM AVAILABLE</span> ${pad(gi1(ho.avail), 9)} <span class="c">SWAPPING</span> ${swapRate(ho) || 'N/A'}` : ''));
     const per = c.per_core, n = per.length;
     if (n) {
       // as many 18-character columns as fit across the card (at least 4), so big CPUs take fewer rows
@@ -972,7 +986,7 @@
     if (still.length) out.unshift(`<span class="chip crit" title="A hot card with its fan at 0%: the fan has probably failed or is blocked."><span class="dot"></span><b>fan stopped</b>GPU ${still.map(g => g.index).join(', ')}</span>`);
     if (lost > 0) out.unshift(`<span class="chip crit" title="This machine has shown ${j.gpus_expected} GPUs before. A card that drops out has usually crashed or lost its riser or power. After a day with fewer, that is taken as the machine's normal."><span class="dot"></span><b>${lost} GPU${lost > 1 ? 's' : ''} missing</b>${(j.gpus || []).length} of ${j.gpus_expected} reporting</span>`);
     if (ho.pressure === 'warning' || ho.pressure === 'critical')
-      out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" title="This machine is running short of memory. At critical, the system may stop programs to free some."><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
+      out.unshift(`<span class="chip ${ho.pressure === 'critical' ? 'crit' : 'warn'}" data-k="mempress"><span class="dot"></span><b>memory pressure</b>${ho.pressure}${ho.swap_used ? ' · ' + gi1(ho.swap_used) + ' swap' : ''}</span>`);
     return out.join('');
   }
 
@@ -990,7 +1004,7 @@
     const hot = j.gpus.filter(g => g.temp != null && g.temp >= 85).length;
     if (hot) out.push(['y', `${hot} GPU${hot > 1 ? 's' : ''} at 85°C or more`]);
     if (j.host.pressure === 'critical') out.push(['r', 'almost out of memory']);
-    else if (j.host.pressure === 'warning') out.push(['y', 'short of memory']);
+    else if (j.host.pressure === 'warning') out.push(['y', onlySlow(j.host) ? 'slowed down by memory' : 'short of memory']);
     if (j.services.some(s => isMiner(s) && !s.algos.some(a => a.hashrate > 0))) out.push(['r', 'miner has no hashrate']);
     if (j.installed && j.rev !== S.collectorRev) out.push(['y', 'collector needs updating']);
     return out;
@@ -1218,7 +1232,9 @@
     // host CPU / RAM
     const ho = j.host || {};
     const chips = serviceChips(j);
-    if (e.svcs.innerHTML !== chips) e.svcs.innerHTML = chips;
+    setHTML(e.svcs, chips);
+    const press = e.svcs.querySelector('[data-k="mempress"]');      // set apart from the HTML: its numbers change every second,
+    if (press) press.title = memTip(ho);                            // and redrawing the chip would close the open tooltip
     // host CPU: a bar like the GPU one, with RAM and the CPU temperature under it
     const cu = j.cpu ? j.cpu.util : ho.cpu, ct = j.cpu ? j.cpu.temp : null;
     setText(e.cv, cu == null ? 'N/A' : Math.round(cu) + '%');
